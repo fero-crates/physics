@@ -11,10 +11,12 @@
 //!   damping, gravity scale, rotation locking, automatic sleeping, and continuous collision
 //!   detection (CCD).
 //! - **Shapes**:
-//!   - 2D: circle, box (cuboid), capsule, line segment, convex polygon, and compound shapes.
-//!   - 3D: sphere, box (cuboid), capsule, convex hull, triangle mesh, and compound shapes.
+//!   - 2D: circle, box (cuboid), capsule, line segment, convex polygon, compound, and heightfield.
+//!   - 3D: sphere, box (cuboid), capsule, convex hull, triangle mesh, compound, and heightfield.
 //! - **Collision pipeline**: dynamic BVH broadphase, analytic + GJK/EPA + clipped manifold
-//!   narrowphase, sensors (trigger volumes), and `Started` / `Persisting` / `Ended` events.
+//!   narrowphase, sensors (trigger volumes), `Started` / `Persisting` / `Ended` events, and
+//!   customizable [`d2::PhysicsHooks`] / [`d3::PhysicsHooks`] (dynamic filtering, pre-solve contact
+//!   modification such as one-way platforms and conveyor belts, and post-solve force feedback).
 //! - **Solver & joints**: sequential-impulse (PGS) solver with warm-starting and position
 //!   correction, supporting distance, revolute/hinge (with limits & motor), fixed, prismatic (with
 //!   limits & motor), spherical (3D), and spring joints.
@@ -97,5 +99,6 @@ pub mod d3;
 
 pub use types::{
     BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
-    CombineRule, JointHandle, JointMotor, Material, PhysicsError, QueryFilter, SolverConfig,
+    CombineRule, JointHandle, JointMotor, Material, PairContext, PhysicsError, QueryFilter,
+    SolverConfig,
 };

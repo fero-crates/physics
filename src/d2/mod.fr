@@ -29,6 +29,7 @@
 mod body;
 mod bvh;
 mod character;
+mod hooks;
 mod joint;
 mod narrowphase;
 mod query;
@@ -41,6 +42,7 @@ mod world;
 
 pub use body::{Collider, RigidBody};
 pub use character::{CharacterCollision, CharacterController, CharacterMovement};
+pub use hooks::{ContactForceContext, ContactModifyContext, PhysicsHooks};
 pub use joint::{Joint, JointKind};
 pub use query::{RayHit, ShapeCastHit};
 pub use shape::{MassProperties, Shape};

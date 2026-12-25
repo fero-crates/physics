@@ -60,6 +60,25 @@ pub(crate) fn collide_shapes(
     if let Shape::TriangleMesh { vertices, indices } = shape_a {
         return convex_vs_trimesh(shape_b, iso_b, vertices, indices, iso_a).map(flip_manifold);
     }
+    if let Shape::Heightfield {
+        heights,
+        rows,
+        cols,
+        scale,
+    } = shape_b
+    {
+        return convex_vs_heightfield_3d(shape_a, iso_a, heights, *rows, *cols, *scale, iso_b);
+    }
+    if let Shape::Heightfield {
+        heights,
+        rows,
+        cols,
+        scale,
+    } = shape_a
+    {
+        return convex_vs_heightfield_3d(shape_b, iso_b, heights, *rows, *cols, *scale, iso_a)
+            .map(flip_manifold);
+    }
 
     match (shape_a, shape_b) {
         (Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
@@ -760,6 +779,110 @@ fn convex_vs_trimesh(
                 best_normal = normal;
             }
             all_points.push(cp);
+        }
+    }
+
+    if all_points.is_empty() {
+        return None;
+    }
+    let reduced = reduce_manifold_points(all_points, best_normal);
+    Some(ContactManifold {
+        normal: best_normal,
+        points: reduced,
+    })
+}
+
+/// O(1) cell-indexed collision between convex shape A and a 3D heightfield B.
+fn convex_vs_heightfield_3d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    heights: &[f32],
+    rows: usize,
+    cols: usize,
+    scale: Vec3,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    if rows < 2 || cols < 2 || heights.len() != rows * cols || scale.x <= 0.0 || scale.z <= 0.0 {
+        return None;
+    }
+    let rel_iso = iso_b.inverse().mul(iso_a);
+    let local_aabb = shape_a.aabb(rel_iso);
+    let hx = 0.5 * scale.x;
+    let hz = 0.5 * scale.z;
+    if local_aabb.max.x < -hx
+        || local_aabb.min.x > hx
+        || local_aabb.max.z < -hz
+        || local_aabb.min.z > hz
+    {
+        return None;
+    }
+
+    let cell_cols = cols - 1;
+    let cell_rows = rows - 1;
+    let dx = scale.x / cell_cols as f32;
+    let dz = scale.z / cell_rows as f32;
+
+    let c_min = (((local_aabb.min.x + hx) / dx).floor() as isize).clamp(0, (cell_cols - 1) as isize)
+        as usize;
+    let c_max = (((local_aabb.max.x + hx) / dx).floor() as isize).clamp(0, (cell_cols - 1) as isize)
+        as usize;
+    let r_min = (((local_aabb.min.z + hz) / dz).floor() as isize).clamp(0, (cell_rows - 1) as isize)
+        as usize;
+    let r_max = (((local_aabb.max.z + hz) / dz).floor() as isize).clamp(0, (cell_rows - 1) as isize)
+        as usize;
+
+    let mut all_points = Vec::new();
+    let mut best_normal = Vec3::NEG_Y;
+    let mut deepest = 0.0f32;
+
+    for r in r_min..=r_max {
+        let z0 = -hz + (r as f32) * dz;
+        let z1 = z0 + dz;
+        for c in c_min..=c_max {
+            let x0 = -hx + (c as f32) * dx;
+            let x1 = x0 + dx;
+            let h00 = heights[r * cols + c] * scale.y;
+            let h10 = heights[r * cols + c + 1] * scale.y;
+            let h01 = heights[(r + 1) * cols + c] * scale.y;
+            let h11 = heights[(r + 1) * cols + c + 1] * scale.y;
+
+            let cell_min_y = h00.min(h10).min(h01).min(h11);
+            let cell_max_y = h00.max(h10).max(h01).max(h11);
+            if local_aabb.max.y < cell_min_y || local_aabb.min.y > cell_max_y {
+                continue;
+            }
+
+            let w00 = iso_b.transform_point(Vec3::new(x0, h00, z0));
+            let w10 = iso_b.transform_point(Vec3::new(x1, h10, z0));
+            let w01 = iso_b.transform_point(Vec3::new(x0, h01, z1));
+            let w11 = iso_b.transform_point(Vec3::new(x1, h11, z1));
+
+            let cell_id = ((r * cell_cols + c) as u32) * 2;
+            for (sub, (t0, t1, t2)) in [(w00, w01, w11), (w00, w11, w10)].into_iter().enumerate() {
+                let tri_id = 10_000 + cell_id + (sub as u32);
+                let hit = match shape_a {
+                    Shape::Sphere { radius } => {
+                        sphere_vs_triangle(iso_a, *radius, t0, t1, t2, iso_b, tri_id)
+                    }
+                    _ => convex_vs_triangle_gjk(shape_a, iso_a, t0, t1, t2, iso_b, tri_id),
+                };
+                if let Some((mut normal, cp)) = hit {
+                    // Ensure terrain normal pushes dynamic shape upward (+Y in B's local space),
+                    // i.e. normal from A toward B points downward (-Y in B's local space).
+                    let local_n = iso_b.inverse_rotate_vec(normal);
+                    if local_n.y > 0.0 {
+                        let tri_up = (t1 - t0).cross(t2 - t0).normalize_or_zero();
+                        if tri_up.length_squared() > 0.0 {
+                            normal = -tri_up;
+                        }
+                    }
+                    if cp.penetration >= deepest {
+                        deepest = cp.penetration;
+                        best_normal = normal;
+                    }
+                    all_points.push(cp);
+                }
+            }
         }
     }
 

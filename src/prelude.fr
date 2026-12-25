@@ -6,5 +6,6 @@
 
 pub use crate::{
     BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
-    CombineRule, JointHandle, JointMotor, Material, PhysicsError, QueryFilter, SolverConfig,
+    CombineRule, JointHandle, JointMotor, Material, PairContext, PhysicsError, QueryFilter,
+    SolverConfig,
 };

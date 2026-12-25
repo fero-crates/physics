@@ -1,0 +1,141 @@
+//! Customizable 3D collision filtering, pre-solve contact modification, and post-solve force
+//! feedback hooks.
+
+use math::Vec3;
+
+use crate::{ColliderHandle, PairContext};
+
+/// Mutable contact parameters passed to [`PhysicsHooks::modify_contact`] after narrowphase
+/// detection and before the impulse solver runs.
+#[derive(Clone, Debug)]
+pub struct ContactModifyContext {
+    /// Pair handles and user-data metadata.
+    pub pair: PairContext,
+    /// World position of body A.
+    pub position_a: Vec3,
+    /// World position of body B.
+    pub position_b: Vec3,
+    /// Linear velocity of body A before contact solving.
+    pub linear_velocity_a: Vec3,
+    /// Linear velocity of body B before contact solving.
+    pub linear_velocity_b: Vec3,
+    /// Contact normal pointing from collider A toward collider B.
+    pub normal: Vec3,
+    /// Deepest penetration depth across the contact manifold.
+    pub max_penetration: f32,
+    /// Representative world-space contact point.
+    pub contact_point: Vec3,
+    /// Combined friction coefficient for this contact pair.
+    pub friction: f32,
+    /// Combined restitution coefficient for this contact pair.
+    pub restitution: f32,
+    /// Target relative tangential velocity `(v_b - v_a)` along the contact surface (e.g., for
+    /// conveyor belts).
+    pub surface_velocity: Vec3,
+    /// Set to `false` to disable physical collision response for this contact this step.
+    pub enabled: bool,
+}
+
+impl ContactModifyContext {
+    /// Returns the contact normal oriented away from `collider` (toward the other collider in the
+    /// pair).
+    ///
+    /// Useful for one-way platforms regardless of canonical pair handle order.
+    #[inline]
+    pub fn normal_from(&self, collider: ColliderHandle) -> Vec3 {
+        if collider == self.pair.collider_a {
+            self.normal
+        } else {
+            -self.normal
+        }
+    }
+
+    /// Sets [`ContactModifyContext::surface_velocity`] so that `conveyor_collider` drives the
+    /// contacting body at world surface velocity `belt_velocity`.
+    #[inline]
+    pub fn set_conveyor_velocity(
+        &mut self,
+        conveyor_collider: ColliderHandle,
+        belt_velocity: Vec3,
+    ) {
+        if conveyor_collider == self.pair.collider_a {
+            self.surface_velocity = belt_velocity;
+        } else if conveyor_collider == self.pair.collider_b {
+            self.surface_velocity = -belt_velocity;
+        }
+    }
+}
+
+/// Post-solve impulse and force summary delivered to [`PhysicsHooks::on_contact_force`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ContactForceContext {
+    /// Pair handles and user-data metadata.
+    pub pair: PairContext,
+    /// Contact normal pointing from collider A toward collider B.
+    pub normal: Vec3,
+    /// Representative world-space contact point.
+    pub contact_point: Vec3,
+    /// Sum of normal impulses applied across all contact points of this manifold during this step.
+    pub total_normal_impulse: f32,
+    /// Equivalent average normal force (`total_normal_impulse / dt`) over this step.
+    pub total_normal_force: f32,
+    /// Largest normal impulse applied at any single contact point of this manifold.
+    pub max_point_impulse: f32,
+    /// Step duration `dt` in seconds.
+    pub dt: f32,
+}
+
+/// Custom collision hooks invoked during
+/// [`World::step_with_hooks`](crate::d3::World::step_with_hooks).
+///
+/// All methods have default no-op implementations so you only need to override the hooks you use.
+///
+/// # Examples
+///
+/// ```fero
+/// use math::Vec3;
+/// use physics::{
+///     ColliderHandle, PairContext,
+///     d3::{Collider, ContactModifyContext, PhysicsHooks, RigidBody, Shape, World},
+/// };
+///
+/// struct Conveyor {
+///     belt: ColliderHandle,
+/// }
+///
+/// impl PhysicsHooks for Conveyor {
+///     fn modify_contact(&self, ctx: &mut ContactModifyContext) {
+///         if ctx.pair.contains_collider(self.belt) {
+///             ctx.set_conveyor_velocity(self.belt, Vec3::new(3.0, 0.0, 0.0));
+///         }
+///     }
+/// }
+///
+/// let mut world = World::new();
+/// let belt = world.add_body(RigidBody::static_body());
+/// let belt_col = world
+///     .add_collider(belt, Collider::new(Shape::cuboid(5.0, 0.2, 2.0).unwrap()))
+///     .unwrap();
+/// let mut hooks = Conveyor { belt: belt_col };
+/// world.step_with_hooks(1.0 / 60.0, &mut hooks);
+/// ```
+pub trait PhysicsHooks {
+    /// Dynamically filters whether a candidate collider pair should interact.
+    ///
+    /// Returning `false` skips narrowphase collision detection, CCD, sensor overlap, and events
+    /// for this pair during the current step.
+    fn filter_contact(&self, _ctx: &PairContext) -> bool {
+        true
+    }
+
+    /// Modifies contact properties after narrowphase detection and before impulse solving.
+    ///
+    /// Can adjust friction, restitution, normal direction, conveyor `surface_velocity`, or set
+    /// `ctx.enabled = false` to suppress contact resolution.
+    fn modify_contact(&self, _ctx: &mut ContactModifyContext) {}
+
+    /// Receives solved normal impulse and force metrics after velocity iterations finish.
+    fn on_contact_force(&mut self, _ctx: &ContactForceContext) {}
+}
+
+impl PhysicsHooks for () {}

@@ -4,10 +4,11 @@ use math::Vec2;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    BodyHandle, BodyType, ColliderHandle, CollisionGroups, JointMotor, Material,
+    BodyHandle, BodyType, ColliderHandle, CollisionGroups, JointMotor, Material, PairContext,
     d2::{
-        Aabb, CharacterCollision, CharacterController, CharacterMovement, Collider, Isometry,
-        Joint, JointKind, MassProperties, RayHit, RigidBody, Shape, ShapeCastHit,
+        Aabb, CharacterCollision, CharacterController, CharacterMovement, Collider,
+        ContactForceContext, Isometry, Joint, JointKind, MassProperties, RayHit, RigidBody, Shape,
+        ShapeCastHit,
     },
 };
 
@@ -121,6 +122,10 @@ enum ShapeDto {
     Compound {
         parts: Vec<(Isometry, Shape)>,
     },
+    Heightfield {
+        heights: Vec<f32>,
+        width: f32,
+    },
 }
 
 impl Serialize for Shape {
@@ -145,6 +150,10 @@ impl Serialize for Shape {
             Shape::Compound { parts } => ShapeDto::Compound {
                 parts: parts.clone(),
             },
+            Shape::Heightfield { heights, width } => ShapeDto::Heightfield {
+                heights: heights.clone(),
+                width: *width,
+            },
         };
         dto.serialize(s)
     }
@@ -167,6 +176,7 @@ impl<'de> Deserialize<'de> for Shape {
                 Shape::ConvexPolygon { vertices, normals }
             }
             ShapeDto::Compound { parts } => Shape::Compound { parts },
+            ShapeDto::Heightfield { heights, width } => Shape::Heightfield { heights, width },
         })
     }
 }
@@ -678,6 +688,47 @@ impl<'de> Deserialize<'de> for CharacterController {
             step_height: dto.step_height,
             snap_to_ground: dto.snap_to_ground,
             max_slides: dto.max_slides,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContactForceContextDto {
+    pair: PairContext,
+    normal: Vec2,
+    contact_point: Vec2,
+    total_normal_impulse: f32,
+    total_normal_force: f32,
+    max_point_impulse: f32,
+    dt: f32,
+}
+
+impl Serialize for ContactForceContext {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ContactForceContextDto {
+            pair: self.pair,
+            normal: self.normal,
+            contact_point: self.contact_point,
+            total_normal_impulse: self.total_normal_impulse,
+            total_normal_force: self.total_normal_force,
+            max_point_impulse: self.max_point_impulse,
+            dt: self.dt,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContactForceContext {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ContactForceContext, D::Error> {
+        let dto = ContactForceContextDto::deserialize(d)?;
+        Ok(ContactForceContext {
+            pair: dto.pair,
+            normal: dto.normal,
+            contact_point: dto.contact_point,
+            total_normal_impulse: dto.total_normal_impulse,
+            total_normal_force: dto.total_normal_force,
+            max_point_impulse: dto.max_point_impulse,
+            dt: dto.dt,
         })
     }
 }

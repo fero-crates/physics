@@ -143,6 +143,16 @@ pub enum Shape {
         /// Child shapes with their transforms relative to the compound shape's local origin.
         parts: Vec<(Isometry, Shape)>,
     },
+    /// A 2D continuous heightfield terrain curve centered horizontally around `x = 0`.
+    ///
+    /// Sample `i` is located at `x = -0.5 * width + i * (width / (heights.len() - 1))`,
+    /// `y = heights[i]`.
+    Heightfield {
+        /// Height values at evenly spaced X samples (at least 2 finite values).
+        heights: Vec<f32>,
+        /// Positive total horizontal width spanned by the heightfield.
+        width: f32,
+    },
 }
 
 impl Shape {
@@ -278,6 +288,41 @@ impl Shape {
         Ok(Shape::Compound { parts })
     }
 
+    /// Creates a 2D heightfield terrain curve from evenly spaced `heights` spanning total
+    /// horizontal `width`.
+    ///
+    /// Returns [`PhysicsError::InvalidShape`] if fewer than 2 heights are provided, any height is
+    /// non-finite, or `width <= 0.0`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use physics::d2::Shape;
+    ///
+    /// let hill = Shape::heightfield(vec![0.0, 0.5, 1.0, 0.5, 0.0], 8.0).unwrap();
+    /// assert!(matches!(hill, Shape::Heightfield { .. }));
+    /// ```
+    pub fn heightfield(heights: Vec<f32>, width: f32) -> Result<Shape, PhysicsError> {
+        if heights.len() < 2 {
+            return Err(PhysicsError::InvalidShape(
+                "heightfield requires at least 2 height samples",
+            ));
+        }
+        if !width.is_finite() || width <= 0.0 {
+            return Err(PhysicsError::InvalidShape(
+                "heightfield width must be positive",
+            ));
+        }
+        for &h in &heights {
+            if !h.is_finite() {
+                return Err(PhysicsError::InvalidShape(
+                    "heightfield heights must be finite",
+                ));
+            }
+        }
+        Ok(Shape::Heightfield { heights, width })
+    }
+
     /// Computes the world-space [`Aabb`] of this shape at transform `iso`.
     pub fn aabb(&self, iso: Isometry) -> Aabb {
         match self {
@@ -322,6 +367,32 @@ impl Shape {
                     aabb = aabb.union(child.aabb(iso.mul(*local_iso)));
                 }
                 aabb
+            }
+            Shape::Heightfield { heights, width } => {
+                if heights.len() < 2 || *width <= 0.0 {
+                    return Aabb::from_center_half_extents(iso.translation, Vec2::ZERO);
+                }
+                let mut min_y = f32::MAX;
+                let mut max_y = f32::MIN;
+                for &h in heights {
+                    min_y = min_y.min(h);
+                    max_y = max_y.max(h);
+                }
+                let hw = 0.5 * *width;
+                let corners = [
+                    Vec2::new(-hw, min_y),
+                    Vec2::new(hw, min_y),
+                    Vec2::new(hw, max_y),
+                    Vec2::new(-hw, max_y),
+                ];
+                let mut min = Vec2::MAX;
+                let mut max = Vec2::MIN;
+                for c in corners {
+                    let w = iso.transform_point(c);
+                    min = min.min(w);
+                    max = max.max(w);
+                }
+                Aabb::from_min_max(min, max)
             }
         }
     }
@@ -399,6 +470,7 @@ impl Shape {
                 }
                 MassProperties::combine(&child_props)
             }
+            Shape::Heightfield { .. } => MassProperties::ZERO,
         }
     }
 
@@ -472,6 +544,24 @@ impl Shape {
                 }
                 best
             }
+            Shape::Heightfield { heights, width } => {
+                if heights.len() < 2 || *width <= 0.0 {
+                    return Vec2::ZERO;
+                }
+                let hw = 0.5 * *width;
+                let step = *width / (heights.len() - 1) as f32;
+                let mut best = Vec2::new(-hw, heights[0]);
+                let mut best_dot = best.dot(dir);
+                for (i, &h) in heights.iter().enumerate().skip(1) {
+                    let p = Vec2::new(-hw + (i as f32) * step, h);
+                    let d = p.dot(dir);
+                    if d > best_dot {
+                        best_dot = d;
+                        best = p;
+                    }
+                }
+                best
+            }
         }
     }
 
@@ -512,6 +602,25 @@ impl Shape {
             Shape::Compound { parts } => parts
                 .iter()
                 .any(|(local_iso, child)| child.contains_point(iso.mul(*local_iso), point)),
+            Shape::Heightfield { heights, width } => {
+                if heights.len() < 2 || *width <= 0.0 {
+                    return false;
+                }
+                let hw = 0.5 * *width;
+                if local.x < -hw || local.x > hw {
+                    return false;
+                }
+                let mut min_y = f32::MAX;
+                for &h in heights {
+                    min_y = min_y.min(h);
+                }
+                let step = *width / (heights.len() - 1) as f32;
+                let fx = ((local.x + hw) / step).clamp(0.0, (heights.len() - 1) as f32);
+                let idx = (fx.floor() as usize).min(heights.len() - 2);
+                let frac = fx - (idx as f32);
+                let surf_y = heights[idx] + (heights[idx + 1] - heights[idx]) * frac;
+                local.y <= surf_y + 1e-4 && local.y >= min_y - 1e-4
+            }
         }
     }
 
@@ -547,6 +656,9 @@ impl Shape {
                 }
                 return best;
             }
+            Shape::Heightfield { heights, width } => {
+                ray_cast_heightfield_2d(local_o, local_d, heights, *width, max_toi)
+            }
         };
         hit.map(|h| ShapeRayHit {
             toi: h.toi,
@@ -571,6 +683,10 @@ impl Shape {
                 .iter()
                 .map(|(iso, c)| iso.translation.length() + c.bounding_radius())
                 .fold(0.0f32, f32::max),
+            Shape::Heightfield { heights, width } => {
+                let max_h = heights.iter().map(|h| h.abs()).fold(0.0f32, f32::max);
+                Vec2::new(0.5 * *width, max_h).length()
+            }
         }
     }
 }
@@ -842,6 +958,60 @@ fn ray_cast_polygon(
         toi: tmin,
         normal: hit_normal,
     })
+}
+
+fn ray_cast_heightfield_2d(
+    origin: Vec2,
+    dir: Vec2,
+    heights: &[f32],
+    width: f32,
+    max_toi: f32,
+) -> Option<ShapeRayHit> {
+    if heights.len() < 2 || width <= 0.0 {
+        return None;
+    }
+    let hw = 0.5 * width;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for &h in heights {
+        min_y = min_y.min(h);
+        max_y = max_y.max(h);
+    }
+    let local_aabb = Aabb::from_min_max(Vec2::new(-hw, min_y - 1e-4), Vec2::new(hw, max_y + 1e-4));
+    let t_enter = local_aabb.ray_intersect(origin, dir, max_toi)?;
+
+    // Determine the exact X-interval spanned by the ray inside [t_enter, max_toi].
+    let x0 = origin.x + dir.x * t_enter;
+    let x1 = origin.x + dir.x * max_toi;
+    let lo_x = x0.min(x1).clamp(-hw, hw);
+    let hi_x = x0.max(x1).clamp(-hw, hw);
+
+    let cells = heights.len() - 1;
+    let step = width / cells as f32;
+    let i_min = (((lo_x + hw) / step).floor() as isize).clamp(0, (cells - 1) as isize) as usize;
+    let i_max = (((hi_x + hw) / step).floor() as isize).clamp(0, (cells - 1) as isize) as usize;
+
+    let mut best: Option<ShapeRayHit> = None;
+    let mut limit = max_toi;
+    let check_cell = |i: usize, limit: &mut f32, best: &mut Option<ShapeRayHit>| {
+        let a = Vec2::new(-hw + (i as f32) * step, heights[i]);
+        let b = Vec2::new(-hw + ((i + 1) as f32) * step, heights[i + 1]);
+        if let Some(h) = ray_cast_segment(origin, dir, a, b, *limit) {
+            *limit = h.toi;
+            *best = Some(h);
+        }
+    };
+
+    if dir.x >= 0.0 {
+        for i in i_min..=i_max {
+            check_cell(i, &mut limit, &mut best);
+        }
+    } else {
+        for i in (i_min..=i_max).rev() {
+            check_cell(i, &mut limit, &mut best);
+        }
+    }
+    best
 }
 
 #[cfg(test)]

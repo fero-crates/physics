@@ -4,11 +4,11 @@
 
 use math::Vec2;
 use physics::{
-    BodyHandle, BodyType, CollisionEventKind, CollisionGroups, CombineRule, JointMotor, Material,
-    PhysicsError, QueryFilter,
+    BodyHandle, BodyType, ColliderHandle, CollisionEventKind, CollisionGroups, CombineRule,
+    JointMotor, Material, PairContext, PhysicsError, QueryFilter,
     d2::{
-        Aabb, CharacterController, Collider, Isometry, Joint, JointKind, MassProperties, RigidBody,
-        Shape, World,
+        Aabb, CharacterController, Collider, ContactForceContext, ContactModifyContext, Isometry,
+        Joint, JointKind, MassProperties, PhysicsHooks, RigidBody, Shape, World,
     },
 };
 
@@ -953,4 +953,176 @@ fn character_controller_slopes_ceiling_and_ground_snap_2d() {
     );
     assert!(snapped.grounded, "expected ground snap when walking off low ledge");
     assert!(snapped.translation.y < -0.05, "expected downward snap, dy={}", snapped.translation.y);
+}
+
+#[test]
+fn physics_hooks_filter_one_way_conveyor_and_force_2d() {
+    struct GameHooks {
+        one_way: ColliderHandle,
+        conveyor: ColliderHandle,
+        max_impact_impulse: f32,
+        max_impact_force: f32,
+        force_callbacks: usize,
+    }
+
+    impl PhysicsHooks for GameHooks {
+        fn filter_contact(&self, ctx: &PairContext) -> bool {
+            // Same non-zero team IDs in body user_data pass through each other (friendly fire off).
+            !(ctx.body_user_data_a != 0 && ctx.body_user_data_a == ctx.body_user_data_b)
+        }
+
+        fn modify_contact(&self, ctx: &mut ContactModifyContext) {
+            if ctx.pair.contains_collider(self.one_way) && ctx.normal_from(self.one_way).y < 0.7 {
+                // Only block bodies landing from above (normal pointing upward out of platform).
+                ctx.enabled = false;
+            }
+            if ctx.pair.contains_collider(self.conveyor) {
+                ctx.set_conveyor_velocity(self.conveyor, Vec2::new(4.0, 0.0));
+                ctx.friction = 1.0;
+            }
+        }
+
+        fn on_contact_force(&mut self, ctx: &ContactForceContext) {
+            self.force_callbacks += 1;
+            if ctx.total_normal_impulse > self.max_impact_impulse {
+                self.max_impact_impulse = ctx.total_normal_impulse;
+            }
+            if ctx.total_normal_force > self.max_impact_force {
+                self.max_impact_force = ctx.total_normal_force;
+            }
+        }
+    }
+
+    let mut world = World::new();
+
+    // 1. Friendly bodies (team = 7) with CCD pass right through each other.
+    let ally_a = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec2::new(-5.0, 10.0))
+            .with_linear_velocity(Vec2::new(40.0, 0.0))
+            .with_gravity_scale(0.0)
+            .with_ccd(true)
+            .with_user_data(7),
+    );
+    world
+        .add_collider(ally_a, Collider::new(Shape::circle(0.5).unwrap()))
+        .unwrap();
+    let ally_b = world.add_body(
+        RigidBody::static_body()
+            .with_position(Vec2::new(-3.0, 10.0))
+            .with_user_data(7),
+    );
+    world
+        .add_collider(ally_b, Collider::new(Shape::cuboid(0.5, 2.0).unwrap()))
+        .unwrap();
+
+    // 2. One-way platform at y = 2.0: jumper passes upward from below, then lands on top!
+    let plat_body = world.add_body(RigidBody::static_body().with_position(Vec2::new(0.0, 2.0)));
+    let one_way = world
+        .add_collider(plat_body, Collider::new(Shape::cuboid(3.0, 0.2).unwrap()))
+        .unwrap();
+    let jumper = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec2::new(0.0, 0.5))
+            .with_linear_velocity(Vec2::new(0.0, 9.0)),
+    );
+    world
+        .add_collider(jumper, Collider::new(Shape::circle(0.3).unwrap()))
+        .unwrap();
+
+    // 3. Conveyor belt at x = 15.0 driving a crate to the right (+4 m/s).
+    let belt_body = world.add_body(RigidBody::static_body().with_position(Vec2::new(15.0, -0.5)));
+    let conveyor = world
+        .add_collider(belt_body, Collider::new(Shape::cuboid(10.0, 0.5).unwrap()))
+        .unwrap();
+    let crate_body = world.add_body(RigidBody::dynamic().with_position(Vec2::new(12.0, 0.5)));
+    world
+        .add_collider(crate_body, Collider::new(Shape::cuboid(0.5, 0.5).unwrap()))
+        .unwrap();
+
+    let mut hooks = GameHooks {
+        one_way,
+        conveyor,
+        max_impact_impulse: 0.0,
+        max_impact_force: 0.0,
+        force_callbacks: 0,
+    };
+
+    for _ in 0..120 {
+        world.step_with_hooks(DT, &mut hooks);
+    }
+
+    // Ally passed cleanly through same-team static blocker despite CCD.
+    assert!(world.body(ally_a).unwrap().position().x > 0.0);
+    // Jumper passed up through y = 2.0 and came to rest ON TOP of the one-way platform (y ~ 2.5).
+    let jy = world.body(jumper).unwrap().position().y;
+    assert!(jy > 2.35 && jy < 2.8, "expected jumper resting on one-way platform, y={}", jy);
+    // Crate on conveyor belt moved strongly to the right.
+    let crate_pos = world.body(crate_body).unwrap().position();
+    assert!(crate_pos.x > 16.0, "expected conveyor to carry crate right, x={}", crate_pos.x);
+    // Post-solve force hook recorded non-zero impulses and forces.
+    assert!(hooks.force_callbacks > 0);
+    assert!(hooks.max_impact_impulse > 0.5);
+    assert!(hooks.max_impact_force > 10.0);
+}
+
+#[test]
+fn heightfield_2d_rolling_raycast_contains_and_validation() {
+    assert!(matches!(
+        Shape::heightfield(vec![0.0], 10.0),
+        Err(PhysicsError::InvalidShape(_))
+    ));
+    assert!(matches!(
+        Shape::heightfield(vec![0.0, 1.0], 0.0),
+        Err(PhysicsError::InvalidShape(_))
+    ));
+
+    // V-shaped valley: high on left/right (y = 4.0), lowest in center (y = 0.0).
+    let heights = vec![4.0, 2.0, 0.0, 2.0, 4.0];
+    let terrain_shape = Shape::heightfield(heights, 16.0).unwrap();
+    assert!(terrain_shape.contains_point(Isometry::IDENTITY, Vec2::new(0.0, 0.0)));
+    assert!(!terrain_shape.contains_point(Isometry::IDENTITY, Vec2::new(0.0, 1.0)));
+
+    let mut world = World::new();
+    let terrain = world.add_body(RigidBody::static_body());
+    let terrain_col = world
+        .add_collider(
+            terrain,
+            Collider::new(terrain_shape).with_material(Material::new(0.2, 0.0, 1.0)),
+        )
+        .unwrap();
+
+    // Drop a ball on the left slope (x = -4.0, surface y = 2.0); it should roll toward the valley.
+    let ball = world.add_body(RigidBody::dynamic().with_position(Vec2::new(-4.0, 3.2)));
+    world
+        .add_collider(
+            ball,
+            Collider::new(Shape::circle(0.4).unwrap()).with_material(Material::new(0.1, 0.0, 1.0)),
+        )
+        .unwrap();
+
+    // Drop a box right in the center valley.
+    let crate_b = world.add_body(RigidBody::dynamic().with_position(Vec2::new(4.0, 3.2)));
+    world
+        .add_collider(crate_b, Collider::new(Shape::cuboid(0.4, 0.4).unwrap()))
+        .unwrap();
+
+    for _ in 0..180 {
+        world.step(DT);
+    }
+
+    let ball_pos = world.body(ball).unwrap().position();
+    assert!(
+        ball_pos.x > -3.0 && ball_pos.y > -0.2,
+        "ball should roll down valley without tunneling: {:?}",
+        ball_pos
+    );
+    assert!(world.body(crate_b).unwrap().position().y > -0.2);
+
+    // Raycast directly onto left slope at x = -4.0 (expected y = 2.0)
+    let hit = world
+        .ray_cast(Vec2::new(-4.0, 6.0), Vec2::NEG_Y, 10.0, QueryFilter::all())
+        .unwrap();
+    assert_eq!(hit.collider, terrain_col);
+    assert!((hit.point.y - 2.0).abs() < 1e-3, "hit y={}", hit.point.y);
 }

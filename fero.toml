@@ -1,6 +1,6 @@
 [package]
 name = "physics"
-version = "0.1.0"
+version = "0.2.0"
 description = "2D and 3D rigid-body physics engine with BVH broadphase, GJK/EPA narrowphase, impulse solver, joints, CCD, spatial queries, and character controllers"
 license = "MIT"
 repository = "https://github.com/fero-crates/physics"

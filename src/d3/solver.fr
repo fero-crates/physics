@@ -36,7 +36,23 @@ pub(crate) struct ActiveContact3 {
     pub(crate) normal: Vec3,
     pub(crate) tangents: [Vec3; 2],
     pub(crate) friction: f32,
+    pub(crate) surface_tangent_velocity: [f32; 2],
+    pub(crate) contact_point: Vec3,
     points: Vec<SolverContactPoint3>,
+}
+
+impl ActiveContact3 {
+    pub(crate) fn impulse_summary(&self) -> (f32, f32) {
+        let mut total = 0.0f32;
+        let mut max_pt = 0.0f32;
+        for pt in &self.points {
+            total += pt.normal_impulse;
+            if pt.normal_impulse > max_pt {
+                max_pt = pt.normal_impulse;
+            }
+        }
+        (total, max_pt)
+    }
 }
 
 /// Input bundle for preparing one active 3D contact manifold.
@@ -48,6 +64,7 @@ pub(crate) struct ContactInput3<'a> {
     pub(crate) local_iso_b: Isometry,
     pub(crate) friction: f32,
     pub(crate) restitution: f32,
+    pub(crate) surface_velocity: Vec3,
     pub(crate) pair: (ColliderHandle, ColliderHandle),
 }
 
@@ -162,6 +179,11 @@ pub(crate) fn prepare_contacts(
             }
         }
 
+        let contact_point = manifold
+            .points
+            .first()
+            .map_or(com_a, |cp| (cp.world_a + cp.world_b) * 0.5);
+
         prepared.push(ActiveContact3 {
             pair,
             body_a,
@@ -171,6 +193,11 @@ pub(crate) fn prepare_contacts(
             normal,
             tangents,
             friction,
+            surface_tangent_velocity: [
+                input.surface_velocity.dot(tangents[0]),
+                input.surface_velocity.dot(tangents[1]),
+            ],
+            contact_point,
             points: pts,
         });
     }
@@ -201,8 +228,8 @@ pub(crate) fn solve_contacts_velocity(
                 _ => continue,
             };
             let v_rel = (vb + wb.cross(pt.r_b)) - (va + wa.cross(pt.r_a));
-            let d_t0 = -v_rel.dot(t0) * pt.tangent_mass[0];
-            let d_t1 = -v_rel.dot(t1) * pt.tangent_mass[1];
+            let d_t0 = -(v_rel.dot(t0) - c.surface_tangent_velocity[0]) * pt.tangent_mass[0];
+            let d_t1 = -(v_rel.dot(t1) - c.surface_tangent_velocity[1]) * pt.tangent_mass[1];
 
             let mut new_t0 = pt.tangent_impulse[0] + d_t0;
             let mut new_t1 = pt.tangent_impulse[1] + d_t1;

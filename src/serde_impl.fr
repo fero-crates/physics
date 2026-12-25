@@ -5,7 +5,7 @@ use slotmap::Key;
 
 use crate::{
     BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
-    CombineRule, JointHandle, JointMotor, Material, QueryFilter, SolverConfig,
+    CombineRule, JointHandle, JointMotor, Material, PairContext, QueryFilter, SolverConfig,
 };
 
 impl Serialize for BodyHandle {
@@ -352,6 +352,53 @@ impl<'de> Deserialize<'de> for JointMotor {
         Ok(JointMotor {
             target_velocity: dto.target_velocity,
             max_impulse: dto.max_impulse,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PairContextDto {
+    collider_a: ColliderHandle,
+    collider_b: ColliderHandle,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    collider_user_data_a: u64,
+    collider_user_data_b: u64,
+    body_user_data_a: u64,
+    body_user_data_b: u64,
+    sensor: bool,
+}
+
+impl Serialize for PairContext {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PairContextDto {
+            collider_a: self.collider_a,
+            collider_b: self.collider_b,
+            body_a: self.body_a,
+            body_b: self.body_b,
+            collider_user_data_a: self.collider_user_data_a,
+            collider_user_data_b: self.collider_user_data_b,
+            body_user_data_a: self.body_user_data_a,
+            body_user_data_b: self.body_user_data_b,
+            sensor: self.sensor,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PairContext {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<PairContext, D::Error> {
+        let dto = PairContextDto::deserialize(d)?;
+        Ok(PairContext {
+            collider_a: dto.collider_a,
+            collider_b: dto.collider_b,
+            body_a: dto.body_a,
+            body_b: dto.body_b,
+            collider_user_data_a: dto.collider_user_data_a,
+            collider_user_data_b: dto.collider_user_data_b,
+            body_user_data_a: dto.body_user_data_a,
+            body_user_data_b: dto.body_user_data_b,
+            sensor: dto.sensor,
         })
     }
 }

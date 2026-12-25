@@ -52,6 +52,12 @@ pub(crate) fn collide_shapes(
     if let Shape::Compound { parts } = shape_b {
         return collide_compound_first(parts, iso_b, shape_a, iso_a).map(flip_manifold);
     }
+    if let Shape::Heightfield { heights, width } = shape_b {
+        return convex_vs_heightfield_2d(shape_a, iso_a, heights, *width, iso_b);
+    }
+    if let Shape::Heightfield { heights, width } = shape_a {
+        return convex_vs_heightfield_2d(shape_b, iso_b, heights, *width, iso_a).map(flip_manifold);
+    }
 
     match (shape_a, shape_b) {
         (Shape::Circle { radius: ra }, Shape::Circle { radius: rb }) => {
@@ -150,6 +156,80 @@ fn collide_compound_first(
         all_points.truncate(4);
     }
 
+    Some(ContactManifold {
+        normal: best_normal,
+        points: all_points,
+    })
+}
+
+/// O(1)-indexed collision between convex shape A and a 2D heightfield B.
+fn convex_vs_heightfield_2d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    heights: &[f32],
+    width: f32,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    if heights.len() < 2 || width <= 0.0 {
+        return None;
+    }
+    let rel_iso = iso_b.inverse().mul(iso_a);
+    let local_aabb = shape_a.aabb(rel_iso);
+    let hw = 0.5 * width;
+    if local_aabb.max.x < -hw || local_aabb.min.x > hw {
+        return None;
+    }
+
+    let cells = heights.len() - 1;
+    let step = width / cells as f32;
+    let i_min =
+        (((local_aabb.min.x + hw) / step).floor() as isize).clamp(0, (cells - 1) as isize) as usize;
+    let i_max =
+        (((local_aabb.max.x + hw) / step).floor() as isize).clamp(0, (cells - 1) as isize) as usize;
+
+    let mut best_normal = Vec2::NEG_Y;
+    let mut deepest = 0.0f32;
+    let mut all_points: Vec<ContactPoint> = Vec::new();
+
+    for i in i_min..=i_max {
+        let seg_a = Vec2::new(-hw + (i as f32) * step, heights[i]);
+        let seg_b = Vec2::new(-hw + ((i + 1) as f32) * step, heights[i + 1]);
+        let seg_min_y = seg_a.y.min(seg_b.y);
+        let seg_max_y = seg_a.y.max(seg_b.y);
+        if local_aabb.max.y < seg_min_y || local_aabb.min.y > seg_max_y {
+            continue;
+        }
+        let seg_shape = Shape::Segment { a: seg_a, b: seg_b };
+        if let Some(mut m) = collide_shapes(shape_a, iso_a, &seg_shape, iso_b) {
+            // Terrain surface normal in B's local space should push A upward (+Y), so normal from
+            // A toward B should point downward (-Y).
+            let local_n = iso_b.inverse_rotate_vec(m.normal);
+            if local_n.y > 0.0 {
+                let seg_dir = seg_b - seg_a;
+                let mut up_n = Vec2::new(-seg_dir.y, seg_dir.x).normalize_or_zero();
+                if up_n.y < 0.0 {
+                    up_n = -up_n;
+                }
+                m.normal = iso_b.rotate_vec(-up_n);
+            }
+            for mut pt in m.points {
+                if pt.penetration >= deepest {
+                    deepest = pt.penetration;
+                    best_normal = m.normal;
+                }
+                pt.feature_id = (700u32 << 16) | (i as u32);
+                all_points.push(pt);
+            }
+        }
+    }
+
+    if all_points.is_empty() {
+        return None;
+    }
+    if all_points.len() > 2 {
+        all_points.sort_by(|a, b| b.penetration.total_cmp(&a.penetration));
+        all_points.truncate(2);
+    }
     Some(ContactManifold {
         normal: best_normal,
         points: all_points,

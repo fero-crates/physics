@@ -400,6 +400,43 @@ pub struct CollisionEvent {
     pub sensor: bool,
 }
 
+/// Pair metadata passed to physics collision hooks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PairContext {
+    /// First collider in canonical handle order.
+    pub collider_a: ColliderHandle,
+    /// Second collider in canonical handle order.
+    pub collider_b: ColliderHandle,
+    /// Parent rigid body of `collider_a`.
+    pub body_a: BodyHandle,
+    /// Parent rigid body of `collider_b`.
+    pub body_b: BodyHandle,
+    /// `user_data` stored on `collider_a`.
+    pub collider_user_data_a: u64,
+    /// `user_data` stored on `collider_b`.
+    pub collider_user_data_b: u64,
+    /// `user_data` stored on `body_a`.
+    pub body_user_data_a: u64,
+    /// `user_data` stored on `body_b`.
+    pub body_user_data_b: u64,
+    /// `true` if either collider is a sensor.
+    pub sensor: bool,
+}
+
+impl PairContext {
+    /// Returns `true` if either collider in this pair matches `handle`.
+    #[inline]
+    pub fn contains_collider(&self, handle: ColliderHandle) -> bool {
+        self.collider_a == handle || self.collider_b == handle
+    }
+
+    /// Returns `true` if either body in this pair matches `handle`.
+    #[inline]
+    pub fn contains_body(&self, handle: BodyHandle) -> bool {
+        self.body_a == handle || self.body_b == handle
+    }
+}
+
 /// Filter controlling which colliders participate in spatial queries and character movement.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct QueryFilter {

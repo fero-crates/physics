@@ -19,6 +19,13 @@ fn serde_roundtrip_world_2d() {
     let ball_col = world
         .add_collider(ball, Collider::new(Shape::circle(0.5).unwrap()))
         .unwrap();
+    let hill = world.add_body(RigidBody::static_body().with_position(Vec2::new(20.0, 0.0)));
+    world
+        .add_collider(
+            hill,
+            Collider::new(Shape::heightfield(vec![0.0, 1.0, 0.0], 6.0).unwrap()),
+        )
+        .unwrap();
     let _j = world
         .add_joint(Joint::spring(
             floor,
@@ -36,8 +43,8 @@ fn serde_roundtrip_world_2d() {
     let encoded = json::to_string(&world).unwrap();
     let mut restored: World = json::from_str(encoded.as_str()).unwrap();
 
-    assert_eq!(restored.body_count(), 2);
-    assert_eq!(restored.collider_count(), 2);
+    assert_eq!(restored.body_count(), 3);
+    assert_eq!(restored.collider_count(), 3);
     assert_eq!(restored.joint_count(), 1);
     assert_eq!(
         restored.body(ball).unwrap().position(),
@@ -77,6 +84,16 @@ fn serde_roundtrip_world_3d() {
     let cube_col = world
         .add_collider(cube, Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap()))
         .unwrap();
+    let hill = world.add_body(RigidBody::static_body().with_position(Vec3::new(20.0, 0.0, 0.0)));
+    world
+        .add_collider(
+            hill,
+            Collider::new(
+                Shape::heightfield(vec![0.0, 1.0, 0.5, 0.0], 2, 2, Vec3::new(4.0, 1.0, 4.0))
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
     let _j = world
         .add_joint(Joint::distance(floor, cube, Vec3::ZERO, Vec3::ZERO, 4.0))
         .unwrap();
@@ -86,8 +103,8 @@ fn serde_roundtrip_world_3d() {
     let encoded = json::to_string(&world).unwrap();
     let mut restored: World = json::from_str(encoded.as_str()).unwrap();
 
-    assert_eq!(restored.body_count(), 2);
-    assert_eq!(restored.collider_count(), 2);
+    assert_eq!(restored.body_count(), 3);
+    assert_eq!(restored.collider_count(), 3);
     assert_eq!(restored.joint_count(), 1);
 
     let hit = restored
@@ -129,4 +146,20 @@ fn serde_roundtrip_core_events_and_filters() {
         .exclude_body(BodyHandle::from_bits(10));
     let fs = json::to_string(&filter).unwrap();
     assert_eq!(json::from_str::<QueryFilter>(fs.as_str()).unwrap(), filter);
+
+    let pair = physics::PairContext {
+        collider_a: ColliderHandle::from_bits(1),
+        collider_b: ColliderHandle::from_bits(2),
+        body_a: BodyHandle::from_bits(10),
+        body_b: BodyHandle::from_bits(20),
+        collider_user_data_a: 100,
+        collider_user_data_b: 200,
+        body_user_data_a: 300,
+        body_user_data_b: 400,
+        sensor: false,
+    };
+    assert!(pair.contains_collider(ColliderHandle::from_bits(1)));
+    assert!(pair.contains_body(BodyHandle::from_bits(20)));
+    let ps = json::to_string(&pair).unwrap();
+    assert_eq!(json::from_str::<physics::PairContext>(ps.as_str()).unwrap(), pair);
 }

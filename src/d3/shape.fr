@@ -170,6 +170,21 @@ pub enum Shape {
         /// Child shapes with transforms relative to the compound shape's local origin.
         parts: Vec<(Isometry, Shape)>,
     },
+    /// A 3D heightfield terrain grid centered horizontally around `(x = 0, z = 0)`.
+    ///
+    /// Sample `(row, col)` is stored in row-major order at `heights[row * cols + col]`, mapping
+    /// to local coordinates `x = -0.5 * scale.x + col * dx`, `y = heights[row * cols + col] *
+    /// scale.y`, `z = -0.5 * scale.z + row * dz`.
+    Heightfield {
+        /// Row-major height samples (`rows * cols` finite values).
+        heights: Vec<f32>,
+        /// Number of sample rows along the Z axis (`>= 2`).
+        rows: usize,
+        /// Number of sample columns along the X axis (`>= 2`).
+        cols: usize,
+        /// Total `(width_x, height_scale_y, depth_z)` dimensions (`x > 0`, `z > 0`).
+        scale: Vec3,
+    },
 }
 
 impl Shape {
@@ -320,6 +335,64 @@ impl Shape {
         Ok(Shape::Compound { parts })
     }
 
+    /// Creates a 3D heightfield terrain grid from row-major `heights` (`rows * cols`) and total
+    /// `(width_x, height_scale_y, depth_z)` `scale`.
+    ///
+    /// Returns [`PhysicsError::InvalidShape`] if `rows < 2`, `cols < 2`,
+    /// `heights.len() != rows * cols`, any height is non-finite, or `scale.x <= 0.0` /
+    /// `scale.z <= 0.0`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use math::Vec3;
+    /// use physics::d3::Shape;
+    ///
+    /// let heights = vec![0.0; 9]; // 3x3 flat grid
+    /// let terrain = Shape::heightfield(heights, 3, 3, Vec3::new(10.0, 1.0, 10.0)).unwrap();
+    /// assert!(matches!(terrain, Shape::Heightfield { .. }));
+    /// ```
+    pub fn heightfield(
+        heights: Vec<f32>,
+        rows: usize,
+        cols: usize,
+        scale: Vec3,
+    ) -> Result<Shape, PhysicsError> {
+        if rows < 2 || cols < 2 {
+            return Err(PhysicsError::InvalidShape(
+                "heightfield requires at least 2 rows and 2 columns",
+            ));
+        }
+        if heights.len() != rows * cols {
+            return Err(PhysicsError::InvalidShape(
+                "heightfield heights length must equal rows * cols",
+            ));
+        }
+        if !scale.x.is_finite()
+            || !scale.y.is_finite()
+            || !scale.z.is_finite()
+            || scale.x <= 0.0
+            || scale.z <= 0.0
+        {
+            return Err(PhysicsError::InvalidShape(
+                "heightfield scale.x and scale.z must be positive and scale must be finite",
+            ));
+        }
+        for &h in &heights {
+            if !h.is_finite() {
+                return Err(PhysicsError::InvalidShape(
+                    "heightfield heights must be finite",
+                ));
+            }
+        }
+        Ok(Shape::Heightfield {
+            heights,
+            rows,
+            cols,
+            scale,
+        })
+    }
+
     /// Computes the world-space [`Aabb`] of this shape at transform `iso`.
     pub fn aabb(&self, iso: Isometry) -> Aabb {
         match self {
@@ -374,6 +447,39 @@ impl Shape {
                     aabb = aabb.union(child.aabb(iso.mul(*local_iso)));
                 }
                 aabb
+            }
+            Shape::Heightfield {
+                heights,
+                rows,
+                cols,
+                scale,
+            } => {
+                if *rows < 2 || *cols < 2 || heights.len() != (*rows) * (*cols) {
+                    return Aabb::from_center_half_extents(iso.translation, Vec3::ZERO);
+                }
+                let mut min_y = f32::MAX;
+                let mut max_y = f32::MIN;
+                for &h in heights {
+                    let y = h * scale.y;
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                let hx = 0.5 * scale.x;
+                let hz = 0.5 * scale.z;
+                let center = Vec3::new(0.0, 0.5 * (min_y + max_y), 0.0);
+                let half = Vec3::new(hx, 0.5 * (max_y - min_y), hz);
+                let world_center = iso.transform_point(center);
+                let m = Mat3::from_quat(iso.rotation);
+                let whx = m.x_axis.x.abs() * half.x
+                    + m.y_axis.x.abs() * half.y
+                    + m.z_axis.x.abs() * half.z;
+                let why = m.x_axis.y.abs() * half.x
+                    + m.y_axis.y.abs() * half.y
+                    + m.z_axis.y.abs() * half.z;
+                let whz = m.x_axis.z.abs() * half.x
+                    + m.y_axis.z.abs() * half.y
+                    + m.z_axis.z.abs() * half.z;
+                Aabb::from_center_half_extents(world_center, Vec3::new(whx, why, whz))
             }
         }
     }
@@ -446,6 +552,7 @@ impl Shape {
                 }
                 MassProperties::combine(&child_props)
             }
+            Shape::Heightfield { .. } => MassProperties::ZERO,
         }
     }
 
@@ -520,6 +627,35 @@ impl Shape {
                 }
                 best
             }
+            Shape::Heightfield {
+                heights,
+                rows,
+                cols,
+                scale,
+            } => {
+                if *rows < 2 || *cols < 2 || heights.len() != (*rows) * (*cols) {
+                    return Vec3::ZERO;
+                }
+                let hx = 0.5 * scale.x;
+                let hz = 0.5 * scale.z;
+                let dx = scale.x / (*cols - 1) as f32;
+                let dz = scale.z / (*rows - 1) as f32;
+                let mut best = Vec3::new(-hx, heights[0] * scale.y, -hz);
+                let mut best_dot = best.dot(dir);
+                for r in 0..*rows {
+                    let z = -hz + (r as f32) * dz;
+                    for c in 0..*cols {
+                        let p =
+                            Vec3::new(-hx + (c as f32) * dx, heights[r * (*cols) + c] * scale.y, z);
+                        let d = p.dot(dir);
+                        if d > best_dot {
+                            best_dot = d;
+                            best = p;
+                        }
+                    }
+                }
+                best
+            }
         }
     }
 
@@ -566,6 +702,12 @@ impl Shape {
             Shape::Compound { parts } => parts
                 .iter()
                 .any(|(local_iso, child)| child.contains_point(iso.mul(*local_iso), point)),
+            Shape::Heightfield {
+                heights,
+                rows,
+                cols,
+                scale,
+            } => heightfield_contains_point_3d(local, heights, *rows, *cols, *scale),
         }
     }
 
@@ -616,6 +758,12 @@ impl Shape {
                 }
                 return best;
             }
+            Shape::Heightfield {
+                heights,
+                rows,
+                cols,
+                scale,
+            } => ray_cast_heightfield_3d(local_o, local_d, heights, *rows, *cols, *scale, max_toi),
         };
         hit.map(|h| ShapeRayHit {
             toi: h.toi,
@@ -639,6 +787,13 @@ impl Shape {
                 .iter()
                 .map(|(iso, c)| iso.translation.length() + c.bounding_radius())
                 .fold(0.0f32, f32::max),
+            Shape::Heightfield { heights, scale, .. } => {
+                let max_h = heights
+                    .iter()
+                    .map(|h| (h * scale.y).abs())
+                    .fold(0.0f32, f32::max);
+                Vec3::new(0.5 * scale.x, max_h, 0.5 * scale.z).length()
+            }
         }
     }
 }
@@ -869,6 +1024,211 @@ fn ray_cast_trimesh(
             }
             limit = t;
             best = Some(ShapeRayHit { toi: t, normal: n });
+        }
+    }
+
+    best
+}
+
+fn heightfield_contains_point_3d(
+    local: Vec3,
+    heights: &[f32],
+    rows: usize,
+    cols: usize,
+    scale: Vec3,
+) -> bool {
+    if rows < 2 || cols < 2 || heights.len() != rows * cols || scale.x <= 0.0 || scale.z <= 0.0 {
+        return false;
+    }
+    let hx = 0.5 * scale.x;
+    let hz = 0.5 * scale.z;
+    if local.x < -hx || local.x > hx || local.z < -hz || local.z > hz {
+        return false;
+    }
+    let mut min_y = f32::MAX;
+    for &h in heights {
+        min_y = min_y.min(h * scale.y);
+    }
+    let dx = scale.x / (cols - 1) as f32;
+    let dz = scale.z / (rows - 1) as f32;
+    let fx = ((local.x + hx) / dx).clamp(0.0, (cols - 1) as f32);
+    let fz = ((local.z + hz) / dz).clamp(0.0, (rows - 1) as f32);
+    let c = (fx.floor() as usize).min(cols - 2);
+    let r = (fz.floor() as usize).min(rows - 2);
+    let u = fx - (c as f32);
+    let v = fz - (r as f32);
+
+    let h00 = heights[r * cols + c] * scale.y;
+    let h10 = heights[r * cols + c + 1] * scale.y;
+    let h01 = heights[(r + 1) * cols + c] * scale.y;
+    let h11 = heights[(r + 1) * cols + c + 1] * scale.y;
+
+    // Matches the diagonal split (v00, v01, v11) for v >= u and (v00, v11, v10) for u > v.
+    let surf_y = if v >= u {
+        h00 + u * (h11 - h01) + v * (h01 - h00)
+    } else {
+        h00 + u * (h10 - h00) + v * (h11 - h10)
+    };
+    local.y <= surf_y + 1e-4 && local.y >= min_y - 1e-4
+}
+
+fn ray_cast_single_triangle(
+    origin: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    max_toi: f32,
+) -> Option<ShapeRayHit> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-10 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v0;
+    let u = tvec.dot(pvec) * inv_det;
+    if u < 0.0 || u > 1.0 {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if t >= 0.0 && t <= max_toi {
+        let mut n = e1.cross(e2).normalize_or_zero();
+        if n.dot(dir) > 0.0 {
+            n = -n;
+        }
+        Some(ShapeRayHit { toi: t, normal: n })
+    } else {
+        None
+    }
+}
+
+/// 2D grid DDA raycast over a 3D heightfield, visiting only the cells pierced by the ray.
+fn ray_cast_heightfield_3d(
+    origin: Vec3,
+    dir: Vec3,
+    heights: &[f32],
+    rows: usize,
+    cols: usize,
+    scale: Vec3,
+    max_toi: f32,
+) -> Option<ShapeRayHit> {
+    if rows < 2 || cols < 2 || heights.len() != rows * cols || scale.x <= 0.0 || scale.z <= 0.0 {
+        return None;
+    }
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for &h in heights {
+        let y = h * scale.y;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let hx = 0.5 * scale.x;
+    let hz = 0.5 * scale.z;
+    let local_aabb = Aabb::from_min_max(
+        Vec3::new(-hx, min_y - 1e-4, -hz),
+        Vec3::new(hx, max_y + 1e-4, hz),
+    );
+    let t_enter = local_aabb.ray_intersect(origin, dir, max_toi)?;
+
+    let cell_cols = cols - 1;
+    let cell_rows = rows - 1;
+    let dx = scale.x / cell_cols as f32;
+    let dz = scale.z / cell_rows as f32;
+
+    let start = origin + dir * t_enter;
+    let mut c = (((start.x + hx) / dx).floor() as isize).clamp(0, (cell_cols - 1) as isize);
+    let mut r = (((start.z + hz) / dz).floor() as isize).clamp(0, (cell_rows - 1) as isize);
+
+    let step_c: isize = if dir.x > 1e-12 {
+        1
+    } else if dir.x < -1e-12 {
+        -1
+    } else {
+        0
+    };
+    let step_r: isize = if dir.z > 1e-12 {
+        1
+    } else if dir.z < -1e-12 {
+        -1
+    } else {
+        0
+    };
+
+    let t_delta_x = if step_c != 0 {
+        (dx / dir.x).abs()
+    } else {
+        f32::MAX
+    };
+    let t_delta_z = if step_r != 0 {
+        (dz / dir.z).abs()
+    } else {
+        f32::MAX
+    };
+
+    let next_x_bound = -hx + ((c + if step_c > 0 { 1 } else { 0 }) as f32) * dx;
+    let next_z_bound = -hz + ((r + if step_r > 0 { 1 } else { 0 }) as f32) * dz;
+    let mut t_max_x = if step_c != 0 {
+        (next_x_bound - origin.x) / dir.x
+    } else {
+        f32::MAX
+    };
+    let mut t_max_z = if step_r != 0 {
+        (next_z_bound - origin.z) / dir.z
+    } else {
+        f32::MAX
+    };
+
+    let max_steps = cell_cols + cell_rows + 2;
+    let mut best: Option<ShapeRayHit> = None;
+    let mut limit = max_toi;
+
+    for _ in 0..max_steps {
+        let cu = c as usize;
+        let ru = r as usize;
+        let x0 = -hx + (cu as f32) * dx;
+        let x1 = x0 + dx;
+        let z0 = -hz + (ru as f32) * dz;
+        let z1 = z0 + dz;
+        let v00 = Vec3::new(x0, heights[ru * cols + cu] * scale.y, z0);
+        let v10 = Vec3::new(x1, heights[ru * cols + cu + 1] * scale.y, z0);
+        let v01 = Vec3::new(x0, heights[(ru + 1) * cols + cu] * scale.y, z1);
+        let v11 = Vec3::new(x1, heights[(ru + 1) * cols + cu + 1] * scale.y, z1);
+
+        for (a, b, d) in [(v00, v01, v11), (v00, v11, v10)] {
+            if let Some(h) = ray_cast_single_triangle(origin, dir, a, b, d, limit) {
+                limit = h.toi;
+                best = Some(h);
+            }
+        }
+
+        let next_t = t_max_x.min(t_max_z);
+        if best.is_some() && next_t >= limit {
+            break;
+        }
+        if next_t > max_toi || (step_c == 0 && step_r == 0) {
+            break;
+        }
+
+        if t_max_x < t_max_z {
+            c += step_c;
+            t_max_x += t_delta_x;
+            if c < 0 || c >= cell_cols as isize {
+                break;
+            }
+        } else {
+            r += step_r;
+            t_max_z += t_delta_z;
+            if r < 0 || r >= cell_rows as isize {
+                break;
+            }
         }
     }
 

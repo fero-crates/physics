@@ -8,12 +8,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use slotmap::SlotMap;
 
 use crate::{
-    BodyHandle, ColliderHandle, CollisionEvent, CollisionEventKind, JointHandle, PhysicsError,
-    QueryFilter, SolverConfig,
+    BodyHandle, ColliderHandle, CollisionEvent, CollisionEventKind, JointHandle, PairContext,
+    PhysicsError, QueryFilter, SolverConfig,
     d3::{
         body::{Collider, RigidBody},
         bvh::Bvh,
         character::{CharacterController, CharacterMovement},
+        hooks::{ContactForceContext, ContactModifyContext, PhysicsHooks},
         joint::Joint,
         narrowphase::{ContactManifold, collide_shapes, shape_cast_3d, shapes_overlap},
         query::{RayHit, ShapeCastHit},
@@ -352,6 +353,14 @@ impl World {
     ///
     /// Does nothing if `dt <= 0.0` or non-finite.
     pub fn step(&mut self, dt: f32) {
+        self.step_with_hooks(dt, &mut ());
+    }
+
+    /// Advances the 3D simulation by `dt` seconds while invoking custom [`PhysicsHooks`] for
+    /// dynamic contact filtering, pre-solve contact modification, and post-solve force reporting.
+    ///
+    /// Does nothing if `dt <= 0.0` or non-finite.
+    pub fn step_with_hooks<H: PhysicsHooks>(&mut self, dt: f32, hooks: &mut H) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -396,7 +405,7 @@ impl World {
 
         // 4. CCD pre-pass for fast CCD-enabled dynamic bodies.
         let ccd_remaining_dt = if self.config.ccd_enabled {
-            self.run_ccd_pass(dt)
+            self.run_ccd_pass(dt, hooks)
         } else {
             HashMap::new()
         };
@@ -442,6 +451,8 @@ impl World {
         let mut new_active_sensors: HashSet<(ColliderHandle, ColliderHandle)> = HashSet::new();
         let mut new_manifolds: HashMap<(ColliderHandle, ColliderHandle), ContactManifold> =
             HashMap::new();
+        let mut contact_overrides: HashMap<(ColliderHandle, ColliderHandle), (f32, f32, Vec3)> =
+            HashMap::new();
         let mut wake_bodies: Vec<BodyHandle> = Vec::new();
 
         for pair in candidate_pairs {
@@ -479,6 +490,20 @@ impl World {
             if !any_movable {
                 continue;
             }
+            let pair_ctx = PairContext {
+                collider_a: col_a_h,
+                collider_b: col_b_h,
+                body_a: col_a.body,
+                body_b: col_b.body,
+                collider_user_data_a: col_a.user_data,
+                collider_user_data_b: col_b.user_data,
+                body_user_data_a: body_a.user_data,
+                body_user_data_b: body_b.user_data,
+                sensor: any_sensor,
+            };
+            if !hooks.filter_contact(&pair_ctx) {
+                continue;
+            }
             let a_inactive =
                 body_a.body_type.is_static() || (body_a.body_type.is_dynamic() && body_a.sleeping);
             let b_inactive =
@@ -505,6 +530,41 @@ impl World {
             }
 
             if let Some(mut manifold) = collide_shapes(&col_a.shape, iso_a, &col_b.shape, iso_b) {
+                let mut friction = col_a.material.combine_friction(col_b.material);
+                let mut restitution = col_a.material.combine_restitution(col_b.material);
+                let mut max_pen = 0.0f32;
+                let mut rep_pt = iso_a.translation;
+                for pt in &manifold.points {
+                    if pt.penetration >= max_pen {
+                        max_pen = pt.penetration;
+                        rep_pt = (pt.world_a + pt.world_b) * 0.5;
+                    }
+                }
+                let mut mod_ctx = ContactModifyContext {
+                    pair: pair_ctx,
+                    position_a: body_a.position,
+                    position_b: body_b.position,
+                    linear_velocity_a: body_a.linear_velocity,
+                    linear_velocity_b: body_b.linear_velocity,
+                    normal: manifold.normal,
+                    max_penetration: max_pen,
+                    contact_point: rep_pt,
+                    friction,
+                    restitution,
+                    surface_velocity: Vec3::ZERO,
+                    enabled: true,
+                };
+                hooks.modify_contact(&mut mod_ctx);
+                if !mod_ctx.enabled {
+                    continue;
+                }
+                if let Some(n) = mod_ctx.normal.try_normalize() {
+                    manifold.normal = n;
+                }
+                friction = mod_ctx.friction.max(0.0);
+                restitution = mod_ctx.restitution.max(0.0);
+                contact_overrides.insert(pair, (friction, restitution, mod_ctx.surface_velocity));
+
                 if let Some(prev) = self.manifolds.get(&pair) {
                     for pt in &mut manifold.points {
                         for old in &prev.points {
@@ -600,8 +660,14 @@ impl World {
             ) else {
                 continue;
             };
-            let friction = ca.material.combine_friction(cb.material);
-            let restitution = ca.material.combine_restitution(cb.material);
+            let (friction, restitution, surface_velocity) =
+                contact_overrides.get(&pair).copied().unwrap_or_else(|| {
+                    (
+                        ca.material.combine_friction(cb.material),
+                        ca.material.combine_restitution(cb.material),
+                        Vec3::ZERO,
+                    )
+                });
             solver_inputs.push(ContactInput3 {
                 manifold,
                 body_a: ca.body,
@@ -610,6 +676,7 @@ impl World {
                 local_iso_b: cb.local_isometry,
                 friction,
                 restitution,
+                surface_velocity,
                 pair,
             });
         }
@@ -623,6 +690,37 @@ impl World {
         }
 
         store_contact_impulses(&active_contacts, &mut self.manifolds);
+        let inv_dt = 1.0 / dt;
+        for c in &active_contacts {
+            let (total_normal_impulse, max_point_impulse) = c.impulse_summary();
+            if let (Some(ca), Some(cb), Some(ba), Some(bb)) = (
+                self.colliders.get(c.pair.0.key()),
+                self.colliders.get(c.pair.1.key()),
+                self.bodies.get(c.body_a.key()),
+                self.bodies.get(c.body_b.key()),
+            ) {
+                let ctx = ContactForceContext {
+                    pair: PairContext {
+                        collider_a: c.pair.0,
+                        collider_b: c.pair.1,
+                        body_a: c.body_a,
+                        body_b: c.body_b,
+                        collider_user_data_a: ca.user_data,
+                        collider_user_data_b: cb.user_data,
+                        body_user_data_a: ba.user_data,
+                        body_user_data_b: bb.user_data,
+                        sensor: false,
+                    },
+                    normal: c.normal,
+                    contact_point: c.contact_point,
+                    total_normal_impulse,
+                    total_normal_force: total_normal_impulse * inv_dt,
+                    max_point_impulse,
+                    dt,
+                };
+                hooks.on_contact_force(&ctx);
+            }
+        }
 
         // 10. Integrate positions & rotations around center of mass.
         for (key, body) in self.bodies.iter_mut() {
@@ -769,7 +867,7 @@ impl World {
         }
     }
 
-    fn run_ccd_pass(&mut self, dt: f32) -> HashMap<BodyHandle, f32> {
+    fn run_ccd_pass<H: PhysicsHooks>(&mut self, dt: f32, hooks: &H) -> HashMap<BodyHandle, f32> {
         let mut remaining_dt_map = HashMap::new();
         let max_substeps = self.config.ccd_max_substeps.max(1);
         let fast_bodies: Vec<BodyHandle> = self
@@ -835,6 +933,35 @@ impl World {
                     let Some(other_body) = self.bodies.get(other_col.body.key()) else {
                         continue;
                     };
+                    let ccd_pair = canonical_pair(ch, other_h);
+                    let pair_ctx = if ccd_pair.0 == ch {
+                        PairContext {
+                            collider_a: ch,
+                            collider_b: other_h,
+                            body_a: bh,
+                            body_b: other_col.body,
+                            collider_user_data_a: col.user_data,
+                            collider_user_data_b: other_col.user_data,
+                            body_user_data_a: body.user_data,
+                            body_user_data_b: other_body.user_data,
+                            sensor: false,
+                        }
+                    } else {
+                        PairContext {
+                            collider_a: other_h,
+                            collider_b: ch,
+                            body_a: other_col.body,
+                            body_b: bh,
+                            collider_user_data_a: other_col.user_data,
+                            collider_user_data_b: col.user_data,
+                            body_user_data_a: other_body.user_data,
+                            body_user_data_b: body.user_data,
+                            sensor: false,
+                        }
+                    };
+                    if !hooks.filter_contact(&pair_ctx) {
+                        continue;
+                    }
                     let other_iso = other_body.isometry().mul(other_col.local_isometry);
                     let rel_vel = vel - other_body.linear_velocity;
                     if let Some(res) = shape_cast_3d(
