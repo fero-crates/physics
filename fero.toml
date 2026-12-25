@@ -5,7 +5,7 @@ description = "2D and 3D rigid-body physics engine with BVH broadphase, GJK/EPA 
 license = "MIT"
 repository = "https://github.com/fero-crates/physics"
 authors = ["Fero Contributors"]
-categories = ["game-development", "simulation", "mathematics"]
+categories = ["game-development", "mathematics"]
 keywords = ["physics", "collision", "rigid-body", "2d", "3d"]
 
 [dependencies]
