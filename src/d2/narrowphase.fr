@@ -1,0 +1,974 @@
+//! 2D narrowphase collision detection: analytic fast paths, SAT + clipping, GJK/EPA,
+//! compound decomposition, and continuous time-of-impact (TOI) shape-casts.
+
+use math::Vec2;
+
+use crate::d2::{shape::Shape, transform::Isometry};
+
+/// A single contact point within a 2D [`ContactManifold`].
+#[derive(Clone, Debug)]
+pub(crate) struct ContactPoint {
+    pub(crate) world_a: Vec2,
+    pub(crate) world_b: Vec2,
+    pub(crate) local_a: Vec2,
+    pub(crate) local_b: Vec2,
+    pub(crate) penetration: f32,
+    pub(crate) normal_impulse: f32,
+    pub(crate) tangent_impulse: f32,
+    pub(crate) feature_id: u32,
+}
+
+/// Persistent contact manifold between two colliders `(A, B)`.
+///
+/// Convention: `normal` always points from A toward B.
+#[derive(Clone, Debug)]
+pub(crate) struct ContactManifold {
+    pub(crate) normal: Vec2,
+    pub(crate) points: Vec<ContactPoint>,
+}
+
+/// Result of a 2D shape-cast / TOI sweep.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ToiResult {
+    pub(crate) toi: f32,
+    pub(crate) point: Vec2,
+    /// Unit normal pointing away from the target shape (toward the sweeping shape).
+    pub(crate) normal: Vec2,
+}
+
+/// Computes a contact manifold between `shape_a` at `iso_a` and `shape_b` at `iso_b`.
+///
+/// The returned `normal` points from A to B.
+pub(crate) fn collide_shapes(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    // Handle compound shapes recursively first.
+    if let Shape::Compound { parts } = shape_a {
+        return collide_compound_first(parts, iso_a, shape_b, iso_b);
+    }
+    if let Shape::Compound { parts } = shape_b {
+        return collide_compound_first(parts, iso_b, shape_a, iso_a).map(flip_manifold);
+    }
+
+    match (shape_a, shape_b) {
+        (Shape::Circle { radius: ra }, Shape::Circle { radius: rb }) => {
+            circle_vs_circle(iso_a.translation, *ra, iso_b.translation, *rb, iso_a, iso_b)
+        }
+        (Shape::Circle { radius }, Shape::Box { half_extents }) => {
+            circle_vs_box(iso_a, *radius, iso_b, *half_extents)
+        }
+        (Shape::Box { half_extents }, Shape::Circle { radius }) => {
+            circle_vs_box(iso_b, *radius, iso_a, *half_extents).map(flip_manifold)
+        }
+        (
+            Shape::Circle { radius: ra },
+            Shape::Capsule {
+                half_height,
+                radius: rb,
+            },
+        ) => circle_vs_capsule(iso_a, *ra, iso_b, *half_height, *rb),
+        (
+            Shape::Capsule {
+                half_height,
+                radius: ra,
+            },
+            Shape::Circle { radius: rb },
+        ) => circle_vs_capsule(iso_b, *rb, iso_a, *half_height, *ra).map(flip_manifold),
+        (Shape::Circle { radius }, Shape::Segment { a, b }) => {
+            circle_vs_segment(iso_a, *radius, iso_b, *a, *b)
+        }
+        (Shape::Segment { a, b }, Shape::Circle { radius }) => {
+            circle_vs_segment(iso_b, *radius, iso_a, *a, *b).map(flip_manifold)
+        }
+        (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
+            box_vs_box(iso_a, *ha, iso_b, *hb)
+        }
+        (
+            Shape::Capsule {
+                half_height,
+                radius,
+            },
+            Shape::Box { half_extents },
+        ) => capsule_vs_box(iso_a, *half_height, *radius, iso_b, *half_extents),
+        (
+            Shape::Box { half_extents },
+            Shape::Capsule {
+                half_height,
+                radius,
+            },
+        ) => capsule_vs_box(iso_b, *half_height, *radius, iso_a, *half_extents).map(flip_manifold),
+        _ => gjk_epa_manifold(shape_a, iso_a, shape_b, iso_b),
+    }
+}
+
+/// Fast overlap test (returns `true` if shapes intersect).
+pub(crate) fn shapes_overlap(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> bool {
+    collide_shapes(shape_a, iso_a, shape_b, iso_b).is_some()
+}
+
+fn collide_compound_first(
+    parts_a: &[(Isometry, Shape)],
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let mut best_normal = Vec2::ZERO;
+    let mut deepest = 0.0f32;
+    let mut all_points: Vec<ContactPoint> = Vec::new();
+
+    for (idx, (local_iso, child)) in parts_a.iter().enumerate() {
+        let child_iso = iso_a.mul(*local_iso);
+        if let Some(m) = collide_shapes(child, child_iso, shape_b, iso_b) {
+            for mut pt in m.points {
+                if pt.penetration > deepest {
+                    deepest = pt.penetration;
+                    best_normal = m.normal;
+                }
+                pt.local_a = iso_a.inverse_transform_point(pt.world_a);
+                pt.local_b = iso_b.inverse_transform_point(pt.world_b);
+                pt.feature_id = ((idx as u32) << 16) ^ pt.feature_id;
+                all_points.push(pt);
+            }
+        }
+    }
+
+    if all_points.is_empty() {
+        return None;
+    }
+
+    // Keep up to 4 deepest/spread contact points for compound stability.
+    if all_points.len() > 4 {
+        all_points.sort_by(|a, b| b.penetration.total_cmp(&a.penetration));
+        all_points.truncate(4);
+    }
+
+    Some(ContactManifold {
+        normal: best_normal,
+        points: all_points,
+    })
+}
+
+fn flip_manifold(mut m: ContactManifold) -> ContactManifold {
+    m.normal = -m.normal;
+    for p in &mut m.points {
+        std::mem::swap(&mut p.world_a, &mut p.world_b);
+        std::mem::swap(&mut p.local_a, &mut p.local_b);
+    }
+    m
+}
+
+fn make_contact(
+    world_a: Vec2,
+    world_b: Vec2,
+    iso_a: Isometry,
+    iso_b: Isometry,
+    penetration: f32,
+    feature_id: u32,
+) -> ContactPoint {
+    ContactPoint {
+        world_a,
+        world_b,
+        local_a: iso_a.inverse_transform_point(world_a),
+        local_b: iso_b.inverse_transform_point(world_b),
+        penetration,
+        normal_impulse: 0.0,
+        tangent_impulse: 0.0,
+        feature_id,
+    }
+}
+
+fn circle_vs_circle(
+    center_a: Vec2,
+    ra: f32,
+    center_b: Vec2,
+    rb: f32,
+    iso_a: Isometry,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let diff = center_b - center_a;
+    let dist_sq = diff.length_squared();
+    let r_sum = ra + rb;
+    if dist_sq > r_sum * r_sum {
+        return None;
+    }
+    let dist = dist_sq.sqrt();
+    let normal = if dist > 1e-6 { diff / dist } else { Vec2::Y };
+    let penetration = r_sum - dist;
+    let world_a = center_a + normal * ra;
+    let world_b = center_b - normal * rb;
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, world_b, iso_a, iso_b, penetration, 1)],
+    })
+}
+
+fn circle_vs_box(
+    iso_a: Isometry,
+    radius: f32,
+    iso_b: Isometry,
+    half: Vec2,
+) -> Option<ContactManifold> {
+    let local_center = iso_b.inverse_transform_point(iso_a.translation);
+    let clamped = local_center.clamp(-half, half);
+    let diff = local_center - clamped;
+    let dist_sq = diff.length_squared();
+
+    if dist_sq > radius * radius {
+        return None;
+    }
+
+    let (local_normal, penetration, local_b) = if dist_sq > 1e-10 {
+        let dist = dist_sq.sqrt();
+        // diff points from B to A, so normal from A to B is -diff / dist.
+        (-diff / dist, radius - dist, clamped)
+    } else {
+        // Circle center is inside box: push out along nearest face.
+        let dx = half.x - local_center.x.abs();
+        let dy = half.y - local_center.y.abs();
+        if dx < dy {
+            let sign = if local_center.x >= 0.0 { 1.0 } else { -1.0 };
+            let out_from_b = Vec2::new(sign, 0.0);
+            let face_pt = Vec2::new(sign * half.x, local_center.y);
+            (-out_from_b, radius + dx, face_pt)
+        } else {
+            let sign = if local_center.y >= 0.0 { 1.0 } else { -1.0 };
+            let out_from_b = Vec2::new(0.0, sign);
+            let face_pt = Vec2::new(local_center.x, sign * half.y);
+            (-out_from_b, radius + dy, face_pt)
+        }
+    };
+
+    let normal = iso_b.rotate_vec(local_normal).normalize_or_zero();
+    let world_b = iso_b.transform_point(local_b);
+    let world_a = iso_a.translation + normal * radius;
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, world_b, iso_a, iso_b, penetration, 2)],
+    })
+}
+
+fn circle_vs_capsule(
+    iso_a: Isometry,
+    ra: f32,
+    iso_b: Isometry,
+    half_height: f32,
+    rb: f32,
+) -> Option<ContactManifold> {
+    let local_a = iso_b.inverse_transform_point(iso_a.translation);
+    let closest_y = local_a.y.clamp(-half_height, half_height);
+    let closest_world = iso_b.transform_point(Vec2::new(0.0, closest_y));
+    circle_vs_circle(iso_a.translation, ra, closest_world, rb, iso_a, iso_b)
+}
+
+fn capsule_vs_box(
+    iso_a: Isometry,
+    half_height: f32,
+    radius: f32,
+    iso_b: Isometry,
+    half: Vec2,
+) -> Option<ContactManifold> {
+    let w0 = iso_a.transform_point(Vec2::new(0.0, -half_height));
+    let w1 = iso_a.transform_point(Vec2::new(0.0, half_height));
+    let p0 = iso_b.inverse_transform_point(w0);
+    let p1 = iso_b.inverse_transform_point(w1);
+
+    let dist_sq_at = |t: f32| -> f32 {
+        let p = p0 + (p1 - p0) * t;
+        let c = p.clamp(-half, half);
+        (p - c).length_squared()
+    };
+
+    // Golden-section minimization of convex segment-to-AABB squared distance on [0, 1].
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let phi = 0.618_033_98f32;
+    for _ in 0..24 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        if dist_sq_at(m1) <= dist_sq_at(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let mut best_t = 0.5 * (lo + hi);
+    let mut best_d2 = dist_sq_at(best_t);
+    for t in [0.0f32, 1.0f32] {
+        let d2 = dist_sq_at(t);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+        }
+    }
+
+    let closest_world = w0 + (w1 - w0) * best_t;
+    let mut m = circle_vs_box(
+        Isometry::new(closest_world, iso_a.rotation),
+        radius,
+        iso_b,
+        half,
+    )?;
+    for pt in &mut m.points {
+        pt.local_a = iso_a.inverse_transform_point(pt.world_a);
+    }
+    Some(m)
+}
+
+fn circle_vs_segment(
+    iso_a: Isometry,
+    radius: f32,
+    iso_b: Isometry,
+    seg_a: Vec2,
+    seg_b: Vec2,
+) -> Option<ContactManifold> {
+    let wa = iso_b.transform_point(seg_a);
+    let wb = iso_b.transform_point(seg_b);
+    let ab = wb - wa;
+    let len_sq = ab.length_squared();
+    let t = if len_sq > 1e-12 {
+        ((iso_a.translation - wa).dot(ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = wa + ab * t;
+    let diff = closest - iso_a.translation;
+    let dist_sq = diff.length_squared();
+    if dist_sq > radius * radius {
+        return None;
+    }
+    let dist = dist_sq.sqrt();
+    let normal = if dist > 1e-6 {
+        diff / dist
+    } else {
+        Vec2::new(-ab.y, ab.x).normalize_or_zero()
+    };
+    let penetration = radius - dist;
+    let world_a = iso_a.translation + normal * radius;
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, closest, iso_a, iso_b, penetration, 3)],
+    })
+}
+
+/// 2D SAT + 2-point incident-face clipping for rock-solid Box vs Box stacking.
+fn box_vs_box(iso_a: Isometry, ha: Vec2, iso_b: Isometry, hb: Vec2) -> Option<ContactManifold> {
+    let ax = iso_a.rotate_vec(Vec2::X);
+    let ay = iso_a.rotate_vec(Vec2::Y);
+    let bx = iso_b.rotate_vec(Vec2::X);
+    let by = iso_b.rotate_vec(Vec2::Y);
+
+    let d = iso_b.translation - iso_a.translation;
+
+    let axes = [ax, ay, bx, by];
+    let mut min_pen = f32::MAX;
+    let mut best_axis = 0usize;
+    let mut best_normal = Vec2::Y;
+
+    for (i, &axis) in axes.iter().enumerate() {
+        let proj_a = ha.x * ax.dot(axis).abs() + ha.y * ay.dot(axis).abs();
+        let proj_b = hb.x * bx.dot(axis).abs() + hb.y * by.dot(axis).abs();
+        let dist = d.dot(axis);
+        let pen = proj_a + proj_b - dist.abs();
+        if pen < 0.0 {
+            return None;
+        }
+        // Slight bias favoring A's axes to prevent normal jitter when tied.
+        let biased_pen = if i >= 2 { pen * 1.001 + 1e-5 } else { pen };
+        if biased_pen < min_pen {
+            min_pen = pen;
+            best_axis = i;
+            best_normal = if dist >= 0.0 { axis } else { -axis };
+        }
+    }
+
+    // Reference box owns the separating face; incident box provides the clipped edge.
+    let a_is_ref = best_axis < 2;
+    let (ref_iso, ref_h, inc_iso, inc_h, ref_normal) = if a_is_ref {
+        (iso_a, ha, iso_b, hb, best_normal)
+    } else {
+        (iso_b, hb, iso_a, ha, -best_normal)
+    };
+
+    // Find reference face tangent and extent along ref_normal and tangent.
+    let ref_ax = ref_iso.rotate_vec(Vec2::X);
+    let ref_ay = ref_iso.rotate_vec(Vec2::Y);
+    let (ref_face_center, ref_tangent, ref_side_extent) =
+        if ref_ax.dot(ref_normal).abs() > ref_ay.dot(ref_normal).abs() {
+            let sign = if ref_ax.dot(ref_normal) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let c = ref_iso.translation + ref_ax * (sign * ref_h.x);
+            (c, ref_ay, ref_h.y)
+        } else {
+            let sign = if ref_ay.dot(ref_normal) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let c = ref_iso.translation + ref_ay * (sign * ref_h.y);
+            (c, ref_ax, ref_h.x)
+        };
+
+    // Find the incident face most anti-parallel to ref_normal.
+    let inc_ax = inc_iso.rotate_vec(Vec2::X);
+    let inc_ay = inc_iso.rotate_vec(Vec2::Y);
+    let inc_faces = [
+        (
+            inc_ax,
+            inc_iso.translation + inc_ax * inc_h.x,
+            inc_ay * inc_h.y,
+            0u32,
+        ),
+        (
+            -inc_ax,
+            inc_iso.translation - inc_ax * inc_h.x,
+            inc_ay * inc_h.y,
+            1u32,
+        ),
+        (
+            inc_ay,
+            inc_iso.translation + inc_ay * inc_h.y,
+            inc_ax * inc_h.x,
+            2u32,
+        ),
+        (
+            -inc_ay,
+            inc_iso.translation - inc_ay * inc_h.y,
+            inc_ax * inc_h.x,
+            3u32,
+        ),
+    ];
+    let mut best_inc = 0usize;
+    let mut min_dot = f32::MAX;
+    for (idx, &(n, _, _, _)) in inc_faces.iter().enumerate() {
+        let dot = n.dot(ref_normal);
+        if dot < min_dot {
+            min_dot = dot;
+            best_inc = idx;
+        }
+    }
+    let (_, inc_center, inc_half_edge, inc_face_id) = inc_faces[best_inc];
+    let v0 = inc_center - inc_half_edge;
+    let v1 = inc_center + inc_half_edge;
+
+    // Clip incident segment [v0, v1] against the two side planes of the reference face.
+    let side_offset_pos = ref_face_center.dot(ref_tangent) + ref_side_extent;
+    let side_offset_neg = -ref_face_center.dot(ref_tangent) + ref_side_extent;
+
+    let seg = clip_segment_to_line([v0, v1], ref_tangent, side_offset_pos)?;
+    let seg = clip_segment_to_line(seg, -ref_tangent, side_offset_neg)?;
+
+    let ref_plane_dist = ref_face_center.dot(ref_normal);
+    let mut points = Vec::with_capacity(2);
+    for (k, &pt) in seg.iter().enumerate() {
+        let sep = pt.dot(ref_normal) - ref_plane_dist;
+        if sep <= 1e-4 {
+            let pen = (-sep).max(0.0);
+            let projected_on_ref = pt - ref_normal * sep;
+            let (world_a, world_b) = if a_is_ref {
+                (projected_on_ref, pt)
+            } else {
+                (pt, projected_on_ref)
+            };
+            let fid = ((best_axis as u32) << 8) | (inc_face_id << 2) | (k as u32);
+            points.push(make_contact(world_a, world_b, iso_a, iso_b, pen, fid));
+        }
+    }
+
+    if points.is_empty() {
+        return None;
+    }
+
+    Some(ContactManifold {
+        normal: best_normal,
+        points,
+    })
+}
+
+/// Clips segment `[a, b]` to half-space `p.dot(normal) <= offset`.
+fn clip_segment_to_line(seg: [Vec2; 2], normal: Vec2, offset: f32) -> Option<[Vec2; 2]> {
+    let d0 = seg[0].dot(normal) - offset;
+    let d1 = seg[1].dot(normal) - offset;
+    let mut out = [Vec2::ZERO; 2];
+    let mut count = 0usize;
+
+    if d0 <= 0.0 {
+        out[count] = seg[0];
+        count += 1;
+    }
+    if d1 <= 0.0 {
+        out[count] = seg[1];
+        count += 1;
+    }
+    if (d0 * d1) < 0.0 && count < 2 {
+        let t = d0 / (d0 - d1);
+        out[count] = seg[0] + (seg[1] - seg[0]) * t;
+        count += 1;
+    }
+
+    if count == 2 { Some(out) } else { None }
+}
+
+/// Minkowski difference support point `(support_a(d) - support_b(-d))` storing witness points.
+#[derive(Copy, Clone, Debug)]
+struct SupportPoint {
+    p: Vec2,
+    a: Vec2,
+    b: Vec2,
+}
+
+fn minkowski_support(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    dir: Vec2,
+) -> SupportPoint {
+    let d = if dir.length_squared() > 1e-12 {
+        dir
+    } else {
+        Vec2::X
+    };
+    let a = shape_a.support_world(iso_a, d);
+    let b = shape_b.support_world(iso_b, -d);
+    SupportPoint { p: a - b, a, b }
+}
+
+/// 2D triple cross product `(a x b) x c = b * (a.c) - a * (b.c)`.
+#[inline]
+fn triple_product_2d(a: Vec2, b: Vec2, c: Vec2) -> Vec2 {
+    b * a.dot(c) - a * b.dot(c)
+}
+
+/// General convex 2D collision using GJK + EPA + feature clipping.
+fn gjk_epa_manifold(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let mut dir = iso_b.translation - iso_a.translation;
+    if dir.length_squared() < 1e-10 {
+        dir = Vec2::X;
+    }
+
+    let mut simplex: Vec<SupportPoint> = Vec::with_capacity(3);
+    let first = minkowski_support(shape_a, iso_a, shape_b, iso_b, dir);
+    simplex.push(first);
+    dir = -first.p;
+
+    let mut hit = false;
+    for _ in 0..32 {
+        if dir.length_squared() < 1e-12 {
+            // Origin lies directly on a simplex vertex/edge.
+            hit = true;
+            break;
+        }
+        let next = minkowski_support(shape_a, iso_a, shape_b, iso_b, dir);
+        if next.p.dot(dir) < 0.0 {
+            return None;
+        }
+        simplex.push(next);
+
+        if evolve_simplex_2d(&mut simplex, &mut dir) {
+            hit = true;
+            break;
+        }
+    }
+
+    if !hit {
+        return None;
+    }
+
+    // Ensure simplex is a 3-vertex triangle enclosing the origin for EPA.
+    if simplex.len() < 3 {
+        let extra_dirs = [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y];
+        for &ed in &extra_dirs {
+            if simplex.len() >= 3 {
+                break;
+            }
+            let sp = minkowski_support(shape_a, iso_a, shape_b, iso_b, ed);
+            if simplex.iter().all(|s| (s.p - sp.p).length_squared() > 1e-8) {
+                simplex.push(sp);
+            }
+        }
+        if simplex.len() < 3 {
+            return None;
+        }
+    }
+
+    // Ensure CCW winding for EPA polytope.
+    let area2 = (simplex[1].p - simplex[0].p).perp_dot(simplex[2].p - simplex[0].p);
+    if area2 < 0.0 {
+        simplex.swap(1, 2);
+    }
+
+    // Expanding Polytope Algorithm (EPA) in 2D using simplex centroid for consistent outward
+    // edge normals.
+    let interior = (simplex[0].p + simplex[1].p + simplex[2].p) / 3.0;
+    let mut poly = simplex;
+    let mut best_normal = Vec2::Y;
+    let mut best_dist = f32::MAX;
+    let mut best_idx = 0usize;
+
+    for _ in 0..48 {
+        best_dist = f32::MAX;
+        best_idx = 0;
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i].p;
+            let b = poly[(i + 1) % n].p;
+            let edge = b - a;
+            let mut normal = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+            if normal.length_squared() < 1e-10 {
+                continue;
+            }
+            if normal.dot(a - interior) < 0.0 {
+                normal = -normal;
+            }
+            let dist = normal.dot(a);
+            if dist < best_dist {
+                best_dist = dist;
+                best_normal = normal;
+                best_idx = i;
+            }
+        }
+
+        if best_dist == f32::MAX {
+            return None;
+        }
+
+        let sup = minkowski_support(shape_a, iso_a, shape_b, iso_b, best_normal);
+        let sup_dist = sup.p.dot(best_normal);
+        if sup_dist - best_dist < 1e-4 {
+            break;
+        }
+        poly.insert(best_idx + 1, sup);
+    }
+
+    if best_dist == f32::MAX {
+        return None;
+    }
+
+    // best_normal is outward on A - B, so support_a(best_normal) - support_b(-best_normal) has
+    // distance best_dist >= 0. Therefore moving B by +best_normal separates A and B:
+    // normal from A to B is best_normal!
+    let normal = best_normal;
+    let penetration = best_dist.max(0.0);
+
+    // Try polygon/box face clipping for 2-point stable contact when possible.
+    if let Some(clipped) = build_clipped_manifold_2d(shape_a, iso_a, shape_b, iso_b, normal) {
+        return Some(clipped);
+    }
+
+    // Fallback: interpolate witness points along the closest EPA edge.
+    let e0 = poly[best_idx];
+    let e1 = poly[(best_idx + 1) % poly.len()];
+    let ab = e1.p - e0.p;
+    let len_sq = ab.length_squared();
+    let t = if len_sq > 1e-12 {
+        ((-e0.p).dot(ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let world_a = e0.a + (e1.a - e0.a) * t;
+    let world_b = e0.b + (e1.b - e0.b) * t;
+
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, world_b, iso_a, iso_b, penetration, 10)],
+    })
+}
+
+fn evolve_simplex_2d(simplex: &mut Vec<SupportPoint>, dir: &mut Vec2) -> bool {
+    match simplex.len() {
+        2 => {
+            let b = simplex[0].p;
+            let a = simplex[1].p;
+            let ab = b - a;
+            let ao = -a;
+            if ab.dot(ao) > 0.0 {
+                let perp = triple_product_2d(ab, ao, ab);
+                if perp.length_squared() < 1e-12 {
+                    *dir = ab.perp();
+                } else {
+                    *dir = perp;
+                }
+            } else {
+                simplex.remove(0);
+                *dir = ao;
+            }
+            false
+        }
+        3 => {
+            let c = simplex[0].p;
+            let b = simplex[1].p;
+            let a = simplex[2].p;
+            let ab = b - a;
+            let ac = c - a;
+            let ao = -a;
+            let ab_perp = triple_product_2d(ac, ab, ab);
+            let ac_perp = triple_product_2d(ab, ac, ac);
+            if ab_perp.dot(ao) > 0.0 {
+                simplex.remove(0);
+                *dir = ab_perp;
+                false
+            } else if ac_perp.dot(ao) > 0.0 {
+                simplex.remove(1);
+                *dir = ac_perp;
+                false
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Extracts a 2-point support feature edge along `dir` if the shape has a flat face aligned with
+/// `dir` (Box, ConvexPolygon, Segment).
+fn support_feature_edge_2d(shape: &Shape, iso: Isometry, world_dir: Vec2) -> Option<[Vec2; 2]> {
+    let local_dir = iso.inverse_rotate_vec(world_dir);
+    match shape {
+        Shape::Box { half_extents } => {
+            let corners = [
+                Vec2::new(-half_extents.x, -half_extents.y),
+                Vec2::new(half_extents.x, -half_extents.y),
+                Vec2::new(half_extents.x, half_extents.y),
+                Vec2::new(-half_extents.x, half_extents.y),
+            ];
+            let normals = [Vec2::NEG_Y, Vec2::X, Vec2::Y, Vec2::NEG_X];
+            let mut best = 0usize;
+            let mut best_dot = f32::NEG_INFINITY;
+            for (i, &n) in normals.iter().enumerate() {
+                let d = n.dot(local_dir);
+                if d > best_dot {
+                    best_dot = d;
+                    best = i;
+                }
+            }
+            let a = iso.transform_point(corners[best]);
+            let b = iso.transform_point(corners[(best + 1) % 4]);
+            Some([a, b])
+        }
+        Shape::ConvexPolygon { vertices, normals } => {
+            let mut best = 0usize;
+            let mut best_dot = f32::NEG_INFINITY;
+            for (i, &n) in normals.iter().enumerate() {
+                let d = n.dot(local_dir);
+                if d > best_dot {
+                    best_dot = d;
+                    best = i;
+                }
+            }
+            let a = iso.transform_point(vertices[best]);
+            let b = iso.transform_point(vertices[(best + 1) % vertices.len()]);
+            Some([a, b])
+        }
+        Shape::Segment { a, b } => Some([iso.transform_point(*a), iso.transform_point(*b)]),
+        _ => None,
+    }
+}
+
+fn build_clipped_manifold_2d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    normal: Vec2,
+) -> Option<ContactManifold> {
+    let edge_a = support_feature_edge_2d(shape_a, iso_a, normal)?;
+    let edge_b = support_feature_edge_2d(shape_b, iso_b, -normal)?;
+
+    let dir_a = (edge_a[1] - edge_a[0]).normalize_or_zero();
+    let dir_b = (edge_b[1] - edge_b[0]).normalize_or_zero();
+
+    // Pick whichever edge is more perpendicular to `normal` as the reference edge.
+    let a_is_ref = dir_a.dot(normal).abs() <= dir_b.dot(normal).abs();
+    let (ref_edge, inc_edge, ref_normal) = if a_is_ref {
+        (edge_a, edge_b, normal)
+    } else {
+        (edge_b, edge_a, -normal)
+    };
+
+    let ref_tangent = (ref_edge[1] - ref_edge[0]).normalize_or_zero();
+    if ref_tangent.length_squared() < 1e-8 {
+        return None;
+    }
+    let off0 = -ref_edge[0].dot(ref_tangent);
+    let off1 = ref_edge[1].dot(ref_tangent);
+
+    let seg = clip_segment_to_line(inc_edge, -ref_tangent, off0)?;
+    let seg = clip_segment_to_line(seg, ref_tangent, off1)?;
+
+    let ref_plane = ref_edge[0].dot(ref_normal);
+    let mut points = Vec::with_capacity(2);
+    for (k, &pt) in seg.iter().enumerate() {
+        let sep = pt.dot(ref_normal) - ref_plane;
+        if sep <= 1e-4 {
+            let pen = (-sep).max(0.0);
+            let proj = pt - ref_normal * sep;
+            let (world_a, world_b) = if a_is_ref { (proj, pt) } else { (pt, proj) };
+            points.push(make_contact(
+                world_a,
+                world_b,
+                iso_a,
+                iso_b,
+                pen,
+                20 + k as u32,
+            ));
+        }
+    }
+    if points.is_empty() {
+        None
+    } else {
+        Some(ContactManifold { normal, points })
+    }
+}
+
+/// Computes the earliest time of impact `t in [0, max_toi]` when sweeping `shape_a` starting at
+/// `iso_a` with linear velocity `vel_a` against stationary `shape_b` at `iso_b`.
+///
+/// Uses swept-AABB pre-check + conservative bisection over `collide_shapes`.
+pub(crate) fn shape_cast_2d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    vel_a: Vec2,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    max_toi: f32,
+) -> Option<ToiResult> {
+    if max_toi < 0.0 {
+        return None;
+    }
+
+    // Immediate overlap at t = 0.
+    if let Some(m) = collide_shapes(shape_a, iso_a, shape_b, iso_b) {
+        let pt = m.points.first().map_or(iso_a.translation, |p| p.world_b);
+        return Some(ToiResult {
+            toi: 0.0,
+            point: pt,
+            // m.normal points from A to B; return normal pointing toward A (out of B).
+            normal: -m.normal,
+        });
+    }
+
+    let speed = vel_a.length();
+    if speed < 1e-8 || max_toi <= 0.0 {
+        return None;
+    }
+
+    // Bracket the exact time window [t_enter, t_exit] during which A's AABB overlaps B's AABB
+    // so long-range sweeps never step over small targets.
+    let aabb_a = shape_a.aabb(iso_a);
+    let aabb_b = shape_b.aabb(iso_b);
+    let (t_enter, t_exit) = aabb_sweep_interval_2d(aabb_a, vel_a, aabb_b, max_toi)?;
+
+    let window = t_exit - t_enter;
+    let window_dist = speed * window;
+    let min_dim = shape_a
+        .bounding_radius()
+        .min(shape_b.bounding_radius())
+        .max(0.05);
+    let steps = ((window_dist / (min_dim * 0.5)).ceil() as usize).clamp(4, 128);
+    let dt = window / steps as f32;
+
+    let mut prev_t = t_enter;
+    let mut hit_t = None;
+    if shapes_overlap(
+        shape_a,
+        Isometry::new(iso_a.translation + vel_a * t_enter, iso_a.rotation),
+        shape_b,
+        iso_b,
+    ) {
+        hit_t = Some(t_enter);
+    } else {
+        for i in 1..=steps {
+            let t = t_enter + (i as f32) * dt;
+            let test_iso = Isometry::new(iso_a.translation + vel_a * t, iso_a.rotation);
+            if shapes_overlap(shape_a, test_iso, shape_b, iso_b) {
+                hit_t = Some(t);
+                break;
+            }
+            prev_t = t;
+        }
+    }
+
+    let mut hi = hit_t?;
+    let mut lo = prev_t;
+    let mut best_manifold = collide_shapes(
+        shape_a,
+        Isometry::new(iso_a.translation + vel_a * hi, iso_a.rotation),
+        shape_b,
+        iso_b,
+    )?;
+
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        let test_iso = Isometry::new(iso_a.translation + vel_a * mid, iso_a.rotation);
+        if let Some(m) = collide_shapes(shape_a, test_iso, shape_b, iso_b) {
+            hi = mid;
+            best_manifold = m;
+        } else {
+            lo = mid;
+        }
+    }
+
+    let pt = best_manifold
+        .points
+        .first()
+        .map_or(iso_a.translation + vel_a * lo, |p| p.world_b);
+
+    Some(ToiResult {
+        toi: lo,
+        point: pt,
+        normal: -best_manifold.normal,
+    })
+}
+
+/// Returns the sub-interval `[t_enter, t_exit] ⊆ [0, max_toi]` during which `a + vel * t`
+/// overlaps `b`.
+fn aabb_sweep_interval_2d(
+    a: crate::d2::transform::Aabb,
+    vel: Vec2,
+    b: crate::d2::transform::Aabb,
+    max_toi: f32,
+) -> Option<(f32, f32)> {
+    let lo_bound = b.min - a.max;
+    let hi_bound = b.max - a.min;
+    let mut tmin = 0.0f32;
+    let mut tmax = max_toi;
+    for (v, lo, hi) in [
+        (vel.x, lo_bound.x, hi_bound.x),
+        (vel.y, lo_bound.y, hi_bound.y),
+    ] {
+        if v.abs() < 1e-12 {
+            if 0.0 < lo || 0.0 > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / v;
+            let mut t1 = lo * inv;
+            let mut t2 = hi * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
+}

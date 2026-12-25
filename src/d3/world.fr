@@ -1,0 +1,1136 @@
+//! 3D physics simulation world.
+
+use std::collections::{HashMap, HashSet};
+
+use math::Vec3;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use slotmap::SlotMap;
+
+use crate::{
+    BodyHandle, ColliderHandle, CollisionEvent, CollisionEventKind, JointHandle, PhysicsError,
+    QueryFilter, SolverConfig,
+    d3::{
+        body::{Collider, RigidBody},
+        bvh::Bvh,
+        character::{CharacterController, CharacterMovement},
+        joint::Joint,
+        narrowphase::{ContactManifold, collide_shapes, shape_cast_3d, shapes_overlap},
+        query::{RayHit, ShapeCastHit},
+        shape::{MassProperties, Shape},
+        solver::{
+            ContactInput3, apply_spring_joints, prepare_contacts, solve_contacts_position,
+            solve_contacts_velocity, solve_joints_position, solve_joints_velocity,
+            store_contact_impulses,
+        },
+        transform::{Aabb, Isometry},
+    },
+    types::canonical_pair,
+};
+
+/// The 3D rigid-body simulation world.
+///
+/// Owns all 3D rigid bodies, colliders, joints, broadphase acceleration structures, contact
+/// manifolds, and collision events.
+#[derive(Clone, Debug)]
+pub struct World {
+    gravity: Vec3,
+    config: SolverConfig,
+    bodies: SlotMap<RigidBody>,
+    colliders: SlotMap<Collider>,
+    joints: SlotMap<Joint>,
+    broadphase: Bvh,
+    manifolds: HashMap<(ColliderHandle, ColliderHandle), ContactManifold>,
+    active_pairs: HashSet<(ColliderHandle, ColliderHandle)>,
+    active_sensors: HashSet<(ColliderHandle, ColliderHandle)>,
+    events: Vec<CollisionEvent>,
+}
+
+impl Default for World {
+    fn default() -> World {
+        World::new()
+    }
+}
+
+impl World {
+    /// Creates an empty 3D physics world with standard downward gravity `(0.0, -9.81, 0.0)`.
+    pub fn new() -> World {
+        World::with_gravity(Vec3::new(0.0, -9.81, 0.0))
+    }
+
+    /// Creates an empty 3D physics world with custom `gravity`.
+    pub fn with_gravity(gravity: Vec3) -> World {
+        World {
+            gravity,
+            config: SolverConfig::default(),
+            bodies: SlotMap::new(),
+            colliders: SlotMap::new(),
+            joints: SlotMap::new(),
+            broadphase: Bvh::new(),
+            manifolds: HashMap::new(),
+            active_pairs: HashSet::new(),
+            active_sensors: HashSet::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Returns the world gravity vector.
+    #[inline]
+    pub fn gravity(&self) -> Vec3 {
+        self.gravity
+    }
+
+    /// Sets the world gravity vector and wakes sleeping dynamic bodies if gravity changed.
+    pub fn set_gravity(&mut self, gravity: Vec3) {
+        if self.gravity != gravity {
+            self.gravity = gravity;
+            for (_, body) in self.bodies.iter_mut() {
+                if body.body_type.is_dynamic() {
+                    body.wake_up();
+                }
+            }
+        }
+    }
+
+    /// Returns the active [`SolverConfig`].
+    #[inline]
+    pub fn config(&self) -> &SolverConfig {
+        &self.config
+    }
+
+    /// Returns a mutable reference to the [`SolverConfig`].
+    #[inline]
+    pub fn config_mut(&mut self) -> &mut SolverConfig {
+        &mut self.config
+    }
+
+    /// Replaces the [`SolverConfig`].
+    #[inline]
+    pub fn set_config(&mut self, config: SolverConfig) {
+        self.config = config;
+    }
+
+    /// Adds a [`RigidBody`] to the world and returns its generational [`BodyHandle`].
+    pub fn add_body(&mut self, body: RigidBody) -> BodyHandle {
+        BodyHandle(self.bodies.insert(body))
+    }
+
+    /// Removes a rigid body along with all attached colliders and joints referencing it.
+    pub fn remove_body(&mut self, handle: BodyHandle) -> Option<RigidBody> {
+        let body = self.bodies.remove(handle.key())?;
+        for col in &body.colliders {
+            self.remove_collider_internal(*col, false);
+        }
+        self.joints
+            .retain(|_, j| j.body_a != handle && j.body_b != handle);
+        Some(body)
+    }
+
+    /// Returns a reference to the rigid body identified by `handle`.
+    #[inline]
+    pub fn body(&self, handle: BodyHandle) -> Option<&RigidBody> {
+        self.bodies.get(handle.key())
+    }
+
+    /// Returns a mutable reference to the rigid body identified by `handle`.
+    #[inline]
+    pub fn body_mut(&mut self, handle: BodyHandle) -> Option<&mut RigidBody> {
+        self.bodies.get_mut(handle.key())
+    }
+
+    /// Returns the number of rigid bodies currently in the world.
+    #[inline]
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Iterates over all `(BodyHandle, &RigidBody)` pairs in the world.
+    pub fn bodies(&self) -> impl Iterator<Item = (BodyHandle, &RigidBody)> {
+        self.bodies.iter().map(|(k, b)| (BodyHandle(k), b))
+    }
+
+    /// Attaches a [`Collider`] to `body_handle`, updates the body's mass properties, and registers
+    /// it in the broadphase BVH.
+    pub fn add_collider(
+        &mut self,
+        body_handle: BodyHandle,
+        mut collider: Collider,
+    ) -> Result<ColliderHandle, PhysicsError> {
+        let body_iso = match self.bodies.get(body_handle.key()) {
+            Some(b) => b.isometry(),
+            None => return Err(PhysicsError::InvalidBody(body_handle)),
+        };
+
+        collider.body = body_handle;
+        let world_iso = body_iso.mul(collider.local_isometry);
+        let aabb = collider.shape.aabb(world_iso);
+        let col_handle = ColliderHandle(self.colliders.insert(collider));
+        let proxy = self.broadphase.insert(col_handle, aabb);
+        self.colliders[col_handle.key()].bvh_proxy = proxy;
+
+        if let Some(body) = self.bodies.get_mut(body_handle.key()) {
+            body.colliders.push(col_handle);
+            body.wake_up();
+        }
+        self.recompute_body_mass(body_handle);
+        Ok(col_handle)
+    }
+
+    /// Removes a collider from its body and from the broadphase BVH.
+    pub fn remove_collider(&mut self, handle: ColliderHandle) -> Option<Collider> {
+        self.remove_collider_internal(handle, true)
+    }
+
+    fn remove_collider_internal(
+        &mut self,
+        handle: ColliderHandle,
+        detach_from_body: bool,
+    ) -> Option<Collider> {
+        let col = self.colliders.remove(handle.key())?;
+        if col.bvh_proxy >= 0 {
+            self.broadphase.remove(col.bvh_proxy);
+        }
+        self.manifolds
+            .retain(|&(a, b), _| a != handle && b != handle);
+        self.active_pairs
+            .retain(|&(a, b)| a != handle && b != handle);
+        self.active_sensors
+            .retain(|&(a, b)| a != handle && b != handle);
+        if detach_from_body {
+            if let Some(body) = self.bodies.get_mut(col.body.key()) {
+                body.colliders.retain(|&c| c != handle);
+                body.wake_up();
+            }
+            self.recompute_body_mass(col.body);
+        }
+        Some(col)
+    }
+
+    /// Returns a reference to the collider identified by `handle`.
+    #[inline]
+    pub fn collider(&self, handle: ColliderHandle) -> Option<&Collider> {
+        self.colliders.get(handle.key())
+    }
+
+    /// Returns a mutable reference to the collider identified by `handle`.
+    #[inline]
+    pub fn collider_mut(&mut self, handle: ColliderHandle) -> Option<&mut Collider> {
+        self.colliders.get_mut(handle.key())
+    }
+
+    /// Returns the number of colliders currently in the world.
+    #[inline]
+    pub fn collider_count(&self) -> usize {
+        self.colliders.len()
+    }
+
+    /// Iterates over all `(ColliderHandle, &Collider)` pairs in the world.
+    pub fn colliders(&self) -> impl Iterator<Item = (ColliderHandle, &Collider)> {
+        self.colliders.iter().map(|(k, c)| (ColliderHandle(k), c))
+    }
+
+    /// Returns the world-space [`Isometry`] of a collider.
+    pub fn collider_isometry(&self, handle: ColliderHandle) -> Option<Isometry> {
+        let col = self.colliders.get(handle.key())?;
+        let body = self.bodies.get(col.body.key())?;
+        Some(body.isometry().mul(col.local_isometry))
+    }
+
+    /// Adds a [`Joint`] connecting two distinct valid bodies.
+    pub fn add_joint(&mut self, joint: Joint) -> Result<JointHandle, PhysicsError> {
+        if joint.body_a == joint.body_b {
+            return Err(PhysicsError::InvalidParameter(
+                "joint cannot connect a body to itself",
+            ));
+        }
+        if !self.bodies.contains_key(joint.body_a.key()) {
+            return Err(PhysicsError::InvalidBody(joint.body_a));
+        }
+        if !self.bodies.contains_key(joint.body_b.key()) {
+            return Err(PhysicsError::InvalidBody(joint.body_b));
+        }
+        if let Some(a) = self.bodies.get_mut(joint.body_a.key()) {
+            a.wake_up();
+        }
+        if let Some(b) = self.bodies.get_mut(joint.body_b.key()) {
+            b.wake_up();
+        }
+        Ok(JointHandle(self.joints.insert(joint)))
+    }
+
+    /// Removes a joint from the world.
+    pub fn remove_joint(&mut self, handle: JointHandle) -> Option<Joint> {
+        let j = self.joints.remove(handle.key())?;
+        if let Some(a) = self.bodies.get_mut(j.body_a.key()) {
+            a.wake_up();
+        }
+        if let Some(b) = self.bodies.get_mut(j.body_b.key()) {
+            b.wake_up();
+        }
+        Some(j)
+    }
+
+    /// Returns a reference to the joint identified by `handle`.
+    #[inline]
+    pub fn joint(&self, handle: JointHandle) -> Option<&Joint> {
+        self.joints.get(handle.key())
+    }
+
+    /// Returns a mutable reference to the joint identified by `handle`.
+    #[inline]
+    pub fn joint_mut(&mut self, handle: JointHandle) -> Option<&mut Joint> {
+        self.joints.get_mut(handle.key())
+    }
+
+    /// Returns the number of joints currently in the world.
+    #[inline]
+    pub fn joint_count(&self) -> usize {
+        self.joints.len()
+    }
+
+    /// Returns collision and trigger events generated during the most recent [`World::step`].
+    #[inline]
+    pub fn events(&self) -> &[CollisionEvent] {
+        &self.events
+    }
+
+    /// Drains and returns all accumulated collision and trigger events.
+    #[inline]
+    pub fn drain_events(&mut self) -> Vec<CollisionEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn recompute_body_mass(&mut self, body_handle: BodyHandle) {
+        let Some(body) = self.bodies.get(body_handle.key()) else {
+            return;
+        };
+        if !body.body_type.is_dynamic() {
+            if let Some(b) = self.bodies.get_mut(body_handle.key()) {
+                b.mass_props = MassProperties::ZERO;
+            }
+            return;
+        }
+        if let Some(custom) = body.custom_mass {
+            if let Some(b) = self.bodies.get_mut(body_handle.key()) {
+                b.mass_props = custom;
+            }
+            return;
+        }
+
+        let mut parts = Vec::new();
+        for &ch in &body.colliders {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if !col.is_sensor && col.material.density > 0.0 {
+                    let mp = col
+                        .shape
+                        .mass_properties(col.material.density)
+                        .transformed(col.local_isometry);
+                    parts.push(mp);
+                }
+            }
+        }
+        let combined = if parts.is_empty() {
+            MassProperties::new(1.0, Vec3::ONE, Vec3::ZERO)
+        } else {
+            MassProperties::combine(&parts)
+        };
+        if let Some(b) = self.bodies.get_mut(body_handle.key()) {
+            b.mass_props = combined;
+        }
+    }
+
+    /// Synchronizes the broadphase spatial index with all current body transforms.
+    ///
+    /// Call this after mutating body transforms via [`World::body_mut`] if you perform spatial
+    /// queries ([`World::ray_cast`], [`World::query_point`], [`World::query_aabb`], etc.) before
+    /// the next [`World::step`].
+    pub fn sync_spatial_index(&mut self) {
+        self.sync_broadphase(0.0);
+    }
+
+    /// Advances the 3D simulation by `dt` seconds.
+    ///
+    /// Does nothing if `dt <= 0.0` or non-finite.
+    pub fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.events.clear();
+
+        // 1. Update kinematic bodies & integrate forces/torques for awake dynamic bodies.
+        for (_, body) in self.bodies.iter_mut() {
+            if body.body_type.is_kinematic() {
+                if let Some(target) = body.next_kinematic_pose.take() {
+                    body.linear_velocity = (target.translation - body.position) / dt;
+                    let mut dq = target.rotation * body.rotation.conjugate();
+                    if dq.w < 0.0 {
+                        dq = -dq;
+                    }
+                    let (axis, angle) = dq.to_axis_angle();
+                    body.angular_velocity = axis * (angle / dt);
+                }
+                continue;
+            }
+            if !body.body_type.is_dynamic() || body.sleeping {
+                continue;
+            }
+
+            let inv_m = body.inv_mass();
+            let inv_i = body.world_inv_inertia();
+            body.linear_velocity += (self.gravity * body.gravity_scale + body.force * inv_m) * dt;
+            body.angular_velocity += inv_i.mul_vec3(body.torque) * dt;
+
+            if body.linear_damping > 0.0 {
+                body.linear_velocity /= 1.0 + body.linear_damping * dt;
+            }
+            if body.angular_damping > 0.0 {
+                body.angular_velocity /= 1.0 + body.angular_damping * dt;
+            }
+        }
+
+        // 2. Apply spring forces.
+        apply_spring_joints(&self.joints, &mut self.bodies, dt);
+
+        // 3. Synchronize broadphase BVH.
+        self.sync_broadphase(dt);
+
+        // 4. CCD pre-pass for fast CCD-enabled dynamic bodies.
+        let ccd_remaining_dt = if self.config.ccd_enabled {
+            self.run_ccd_pass(dt)
+        } else {
+            HashMap::new()
+        };
+        if !ccd_remaining_dt.is_empty() {
+            self.sync_broadphase(dt);
+        }
+
+        // 5. Build ignored body-pair set from joints with `collide_connected == false`.
+        let mut ignored_body_pairs: HashSet<(BodyHandle, BodyHandle)> = HashSet::new();
+        for (_, j) in self.joints.iter() {
+            if j.enabled && !j.collide_connected {
+                let p = if j.body_a <= j.body_b {
+                    (j.body_a, j.body_b)
+                } else {
+                    (j.body_b, j.body_a)
+                };
+                ignored_body_pairs.insert(p);
+            }
+        }
+
+        // 6. Broadphase + narrowphase collision detection.
+        let mut candidate_pairs: HashSet<(ColliderHandle, ColliderHandle)> = HashSet::new();
+        let collider_keys: Vec<(ColliderHandle, i32)> = self
+            .colliders
+            .iter()
+            .map(|(k, c)| (ColliderHandle(k), c.bvh_proxy))
+            .collect();
+
+        for (col_a, proxy_a) in collider_keys {
+            if proxy_a < 0 {
+                continue;
+            }
+            let query_aabb = self.broadphase.fat_aabb(proxy_a);
+            self.broadphase.query_aabb(query_aabb, |col_b| {
+                if col_a != col_b {
+                    candidate_pairs.insert(canonical_pair(col_a, col_b));
+                }
+                true
+            });
+        }
+
+        let mut new_active_pairs: HashSet<(ColliderHandle, ColliderHandle)> = HashSet::new();
+        let mut new_active_sensors: HashSet<(ColliderHandle, ColliderHandle)> = HashSet::new();
+        let mut new_manifolds: HashMap<(ColliderHandle, ColliderHandle), ContactManifold> =
+            HashMap::new();
+        let mut wake_bodies: Vec<BodyHandle> = Vec::new();
+
+        for pair in candidate_pairs {
+            let (col_a_h, col_b_h) = pair;
+            let (Some(col_a), Some(col_b)) = (
+                self.colliders.get(col_a_h.key()),
+                self.colliders.get(col_b_h.key()),
+            ) else {
+                continue;
+            };
+            if col_a.body == col_b.body {
+                continue;
+            }
+            if !col_a.groups.interacts(col_b.groups) {
+                continue;
+            }
+            let body_pair = if col_a.body <= col_b.body {
+                (col_a.body, col_b.body)
+            } else {
+                (col_b.body, col_a.body)
+            };
+            if ignored_body_pairs.contains(&body_pair) {
+                continue;
+            }
+
+            let (Some(body_a), Some(body_b)) = (
+                self.bodies.get(col_a.body.key()),
+                self.bodies.get(col_b.body.key()),
+            ) else {
+                continue;
+            };
+
+            let any_movable = !body_a.body_type.is_static() || !body_b.body_type.is_static();
+            let any_sensor = col_a.is_sensor || col_b.is_sensor;
+            if !any_movable {
+                continue;
+            }
+            let a_inactive =
+                body_a.body_type.is_static() || (body_a.body_type.is_dynamic() && body_a.sleeping);
+            let b_inactive =
+                body_b.body_type.is_static() || (body_b.body_type.is_dynamic() && body_b.sleeping);
+            let both_inactive = a_inactive && b_inactive;
+            if both_inactive
+                && !self.active_pairs.contains(&pair)
+                && !self.active_sensors.contains(&pair)
+            {
+                continue;
+            }
+
+            let iso_a = body_a.isometry().mul(col_a.local_isometry);
+            let iso_b = body_b.isometry().mul(col_b.local_isometry);
+            if !col_a.shape.aabb(iso_a).intersects(col_b.shape.aabb(iso_b)) {
+                continue;
+            }
+
+            if any_sensor {
+                if shapes_overlap(&col_a.shape, iso_a, &col_b.shape, iso_b) {
+                    new_active_sensors.insert(pair);
+                }
+                continue;
+            }
+
+            if let Some(mut manifold) = collide_shapes(&col_a.shape, iso_a, &col_b.shape, iso_b) {
+                if let Some(prev) = self.manifolds.get(&pair) {
+                    for pt in &mut manifold.points {
+                        for old in &prev.points {
+                            if pt.feature_id == old.feature_id
+                                || (pt.local_a - old.local_a).length_squared() < 0.01
+                            {
+                                pt.normal_impulse = old.normal_impulse;
+                                pt.tangent_impulse = old.tangent_impulse;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let is_new_pair = !self.active_pairs.contains(&pair);
+                let wake_lin_sq = (self.config.sleep_linear_threshold * 2.0)
+                    * (self.config.sleep_linear_threshold * 2.0);
+                let wake_ang_sq = (self.config.sleep_angular_threshold * 2.0)
+                    * (self.config.sleep_angular_threshold * 2.0);
+                if !both_inactive {
+                    let pre_va =
+                        body_a.linear_velocity - self.gravity * (body_a.gravity_scale * dt);
+                    let pre_vb =
+                        body_b.linear_velocity - self.gravity * (body_b.gravity_scale * dt);
+                    let a_moving = body_a.body_type.is_dynamic()
+                        && !body_a.sleeping
+                        && (pre_va.length_squared() > wake_lin_sq
+                            || body_a.angular_velocity.length_squared() > wake_ang_sq)
+                        || body_a.body_type.is_kinematic()
+                            && (body_a.linear_velocity.length_squared() > 1e-6
+                                || body_a.angular_velocity.length_squared() > 1e-6);
+                    let b_moving = body_b.body_type.is_dynamic()
+                        && !body_b.sleeping
+                        && (pre_vb.length_squared() > wake_lin_sq
+                            || body_b.angular_velocity.length_squared() > wake_ang_sq)
+                        || body_b.body_type.is_kinematic()
+                            && (body_b.linear_velocity.length_squared() > 1e-6
+                                || body_b.angular_velocity.length_squared() > 1e-6);
+                    if body_a.sleeping && (is_new_pair || b_moving) {
+                        wake_bodies.push(col_a.body);
+                    }
+                    if body_b.sleeping && (is_new_pair || a_moving) {
+                        wake_bodies.push(col_b.body);
+                    }
+                }
+                new_active_pairs.insert(pair);
+                new_manifolds.insert(pair, manifold);
+            }
+        }
+
+        // Wake bodies coupled via active joints to awake partners.
+        for (_, joint) in self.joints.iter() {
+            if !joint.enabled {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (
+                self.bodies.get(joint.body_a.key()),
+                self.bodies.get(joint.body_b.key()),
+            ) {
+                if a.body_type.is_dynamic() && b.body_type.is_dynamic() {
+                    if !a.sleeping && b.sleeping {
+                        wake_bodies.push(joint.body_b);
+                    } else if !b.sleeping && a.sleeping {
+                        wake_bodies.push(joint.body_a);
+                    }
+                }
+            }
+        }
+        for bh in wake_bodies {
+            if let Some(b) = self.bodies.get_mut(bh.key()) {
+                b.wake_up();
+            }
+        }
+
+        // 7. Emit collision and sensor events.
+        self.emit_pair_events(&self.active_pairs.clone(), &new_active_pairs, false);
+        self.emit_pair_events(&self.active_sensors.clone(), &new_active_sensors, true);
+        self.active_pairs = new_active_pairs;
+        self.active_sensors = new_active_sensors;
+        self.manifolds = new_manifolds;
+
+        // 8. Prepare solver constraints in deterministic canonical pair order & warm-start.
+        let mut sorted_pairs: Vec<(ColliderHandle, ColliderHandle)> =
+            self.manifolds.keys().copied().collect();
+        sorted_pairs.sort();
+        let mut solver_inputs = Vec::with_capacity(sorted_pairs.len());
+        for pair in sorted_pairs {
+            let Some(manifold) = self.manifolds.get(&pair) else {
+                continue;
+            };
+            let (Some(ca), Some(cb)) = (
+                self.colliders.get(pair.0.key()),
+                self.colliders.get(pair.1.key()),
+            ) else {
+                continue;
+            };
+            let friction = ca.material.combine_friction(cb.material);
+            let restitution = ca.material.combine_restitution(cb.material);
+            solver_inputs.push(ContactInput3 {
+                manifold,
+                body_a: ca.body,
+                body_b: cb.body,
+                local_iso_a: ca.local_isometry,
+                local_iso_b: cb.local_isometry,
+                friction,
+                restitution,
+                pair,
+            });
+        }
+
+        let mut active_contacts = prepare_contacts(&solver_inputs, &mut self.bodies, &self.config);
+
+        // 9. Velocity constraint iterations.
+        for _ in 0..self.config.velocity_iterations.max(1) {
+            solve_joints_velocity(&self.joints, &mut self.bodies, dt);
+            solve_contacts_velocity(&mut active_contacts, &mut self.bodies);
+        }
+
+        store_contact_impulses(&active_contacts, &mut self.manifolds);
+
+        // 10. Integrate positions & rotations around center of mass.
+        for (key, body) in self.bodies.iter_mut() {
+            if body.body_type.is_static() || body.sleeping {
+                continue;
+            }
+            let step_dt = ccd_remaining_dt
+                .get(&BodyHandle(key))
+                .copied()
+                .unwrap_or(dt);
+            body.position += body.linear_velocity * step_dt;
+            let mut omega = body.angular_velocity;
+            if body.lock_rotations[0] {
+                omega.x = 0.0;
+            }
+            if body.lock_rotations[1] {
+                omega.y = 0.0;
+            }
+            if body.lock_rotations[2] {
+                omega.z = 0.0;
+            }
+            body.integrate_rotation(omega * step_dt);
+        }
+
+        // 11. Position correction iterations.
+        for _ in 0..self.config.position_iterations {
+            solve_joints_position(&self.joints, &mut self.bodies);
+            solve_contacts_position(
+                &active_contacts,
+                &self.manifolds,
+                &mut self.bodies,
+                &self.config,
+            );
+        }
+
+        // 12. Clear forces & update sleeping state.
+        let lin_sq = self.config.sleep_linear_threshold * self.config.sleep_linear_threshold;
+        let ang_sq = self.config.sleep_angular_threshold * self.config.sleep_angular_threshold;
+        for (_, body) in self.bodies.iter_mut() {
+            body.force = Vec3::ZERO;
+            body.torque = Vec3::ZERO;
+            if !body.body_type.is_dynamic() {
+                continue;
+            }
+            if self.config.allow_sleep && body.can_sleep && !body.sleeping {
+                if body.linear_velocity.length_squared() < lin_sq
+                    && body.angular_velocity.length_squared() < ang_sq
+                {
+                    body.sleep_timer += dt;
+                    if body.sleep_timer >= self.config.sleep_time_threshold {
+                        body.sleep();
+                    }
+                } else {
+                    body.sleep_timer = 0.0;
+                }
+            }
+        }
+
+        // 13. Final broadphase sync.
+        self.sync_broadphase(0.0);
+    }
+
+    fn emit_pair_events(
+        &mut self,
+        prev: &HashSet<(ColliderHandle, ColliderHandle)>,
+        curr: &HashSet<(ColliderHandle, ColliderHandle)>,
+        sensor: bool,
+    ) {
+        for &pair in curr {
+            let (Some(ca), Some(cb)) = (
+                self.colliders.get(pair.0.key()),
+                self.colliders.get(pair.1.key()),
+            ) else {
+                continue;
+            };
+            let kind = if prev.contains(&pair) {
+                CollisionEventKind::Persisting
+            } else {
+                CollisionEventKind::Started
+            };
+            self.events.push(CollisionEvent {
+                collider_a: pair.0,
+                collider_b: pair.1,
+                body_a: ca.body,
+                body_b: cb.body,
+                kind,
+                sensor,
+            });
+        }
+        for &pair in prev {
+            if !curr.contains(&pair) {
+                let (body_a, body_b) = (
+                    self.colliders
+                        .get(pair.0.key())
+                        .map_or(BodyHandle::NULL, |c| c.body),
+                    self.colliders
+                        .get(pair.1.key())
+                        .map_or(BodyHandle::NULL, |c| c.body),
+                );
+                self.events.push(CollisionEvent {
+                    collider_a: pair.0,
+                    collider_b: pair.1,
+                    body_a,
+                    body_b,
+                    kind: CollisionEventKind::Ended,
+                    sensor,
+                });
+            }
+        }
+        self.events.sort_by(|a, b| {
+            a.sensor
+                .cmp(&b.sensor)
+                .then_with(|| a.collider_a.cmp(&b.collider_a))
+                .then_with(|| a.collider_b.cmp(&b.collider_b))
+        });
+    }
+
+    fn sync_broadphase(&mut self, dt: f32) {
+        let updates: Vec<(ColliderHandle, i32, Aabb, Vec3)> = self
+            .colliders
+            .iter()
+            .filter_map(|(k, col)| {
+                let body = self.bodies.get(col.body.key())?;
+                let iso = body.isometry().mul(col.local_isometry);
+                let aabb = col.shape.aabb(iso);
+                let disp = if body.sleeping {
+                    Vec3::ZERO
+                } else {
+                    body.linear_velocity * dt
+                };
+                Some((ColliderHandle(k), col.bvh_proxy, aabb, disp))
+            })
+            .collect();
+
+        for (ch, proxy, aabb, disp) in updates {
+            if proxy >= 0 {
+                self.broadphase.update(proxy, aabb, disp);
+            } else {
+                let new_proxy = self.broadphase.insert(ch, aabb);
+                if let Some(c) = self.colliders.get_mut(ch.key()) {
+                    c.bvh_proxy = new_proxy;
+                }
+            }
+        }
+    }
+
+    fn run_ccd_pass(&mut self, dt: f32) -> HashMap<BodyHandle, f32> {
+        let mut remaining_dt_map = HashMap::new();
+        let max_substeps = self.config.ccd_max_substeps.max(1);
+        let fast_bodies: Vec<BodyHandle> = self
+            .bodies
+            .iter()
+            .filter_map(|(k, b)| {
+                if b.body_type.is_dynamic() && !b.sleeping && b.ccd_enabled {
+                    let move_dist = b.linear_velocity.length() * dt;
+                    let min_r = b
+                        .colliders
+                        .iter()
+                        .filter_map(|ch| self.colliders.get(ch.key()))
+                        .filter(|c| !c.is_sensor)
+                        .map(|c| c.shape.bounding_radius())
+                        .fold(f32::MAX, f32::min);
+                    if move_dist > min_r * 0.5 && move_dist > 1e-4 {
+                        return Some(BodyHandle(k));
+                    }
+                }
+                None
+            })
+            .collect();
+
+        for bh in fast_bodies {
+            let Some(body) = self.bodies.get(bh.key()) else {
+                continue;
+            };
+            let vel = body.linear_velocity;
+            let body_iso = body.isometry();
+            let col_handles = body.colliders.clone();
+
+            let mut earliest_toi = 1.0f32;
+            let mut hit_normal = Vec3::ZERO;
+
+            for ch in col_handles {
+                let Some(col) = self.colliders.get(ch.key()) else {
+                    continue;
+                };
+                if col.is_sensor {
+                    continue;
+                }
+                let col_iso = body_iso.mul(col.local_isometry);
+                let swept_aabb = col.shape.aabb(col_iso).swept(vel * dt);
+
+                let mut candidates = Vec::new();
+                self.broadphase.query_aabb(swept_aabb, |other_h| {
+                    if other_h != ch {
+                        candidates.push(other_h);
+                    }
+                    true
+                });
+
+                for other_h in candidates {
+                    let Some(other_col) = self.colliders.get(other_h.key()) else {
+                        continue;
+                    };
+                    if other_col.body == bh || other_col.is_sensor {
+                        continue;
+                    }
+                    if !col.groups.interacts(other_col.groups) {
+                        continue;
+                    }
+                    let Some(other_body) = self.bodies.get(other_col.body.key()) else {
+                        continue;
+                    };
+                    let other_iso = other_body.isometry().mul(other_col.local_isometry);
+                    let rel_vel = vel - other_body.linear_velocity;
+                    if let Some(res) = shape_cast_3d(
+                        &col.shape,
+                        col_iso,
+                        rel_vel * dt,
+                        &other_col.shape,
+                        other_iso,
+                        earliest_toi,
+                    ) {
+                        if res.toi > 0.0 && res.toi < earliest_toi {
+                            earliest_toi = res.toi;
+                            hit_normal = res.normal;
+                        }
+                    }
+                }
+            }
+
+            if earliest_toi < 1.0 {
+                if let Some(b) = self.bodies.get_mut(bh.key()) {
+                    let contact_dt = dt * earliest_toi;
+                    b.position += b.linear_velocity * contact_dt - hit_normal * 0.002;
+                    let mut omega = b.angular_velocity;
+                    if b.lock_rotations[0] {
+                        omega.x = 0.0;
+                    }
+                    if b.lock_rotations[1] {
+                        omega.y = 0.0;
+                    }
+                    if b.lock_rotations[2] {
+                        omega.z = 0.0;
+                    }
+                    b.integrate_rotation(omega * contact_dt);
+                    let rem_dt = (dt - contact_dt).min(dt / max_substeps as f32);
+                    remaining_dt_map.insert(bh, rem_dt);
+                }
+            }
+        }
+        remaining_dt_map
+    }
+
+    /// Casts a ray `origin + t * dir` (`t in [0, max_toi]`) and returns the closest hit matching
+    /// `filter`.
+    pub fn ray_cast(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f32,
+        filter: QueryFilter,
+    ) -> Option<RayHit> {
+        if dir.length_squared() < 1e-12 || max_toi < 0.0 {
+            return None;
+        }
+        let mut best: Option<RayHit> = None;
+        self.broadphase.ray_cast(origin, dir, max_toi, |ch, limit| {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if let Some(body) = self.bodies.get(col.body.key()) {
+                    if filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                        let iso = body.isometry().mul(col.local_isometry);
+                        if let Some(h) = col.shape.ray_cast(iso, origin, dir, limit) {
+                            best = Some(RayHit {
+                                collider: ch,
+                                body: col.body,
+                                toi: h.toi,
+                                point: origin + dir * h.toi,
+                                normal: h.normal,
+                            });
+                            return h.toi;
+                        }
+                    }
+                }
+            }
+            limit
+        });
+        best
+    }
+
+    /// Casts a ray and returns all hits sorted by increasing `toi`.
+    pub fn ray_cast_all(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f32,
+        filter: QueryFilter,
+    ) -> Vec<RayHit> {
+        if dir.length_squared() < 1e-12 || max_toi < 0.0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        self.broadphase.ray_cast(origin, dir, max_toi, |ch, limit| {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if let Some(body) = self.bodies.get(col.body.key()) {
+                    if filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                        let iso = body.isometry().mul(col.local_isometry);
+                        if let Some(h) = col.shape.ray_cast(iso, origin, dir, limit) {
+                            hits.push(RayHit {
+                                collider: ch,
+                                body: col.body,
+                                toi: h.toi,
+                                point: origin + dir * h.toi,
+                                normal: h.normal,
+                            });
+                        }
+                    }
+                }
+            }
+            limit
+        });
+        hits.sort_by(|a, b| a.toi.total_cmp(&b.toi));
+        hits
+    }
+
+    /// Sweeps `shape` starting at `iso` along `velocity * t` (`t in [0, max_toi]`) and returns the
+    /// earliest impact matching `filter`.
+    pub fn shape_cast(
+        &self,
+        shape: &Shape,
+        iso: Isometry,
+        velocity: Vec3,
+        max_toi: f32,
+        filter: QueryFilter,
+    ) -> Option<ShapeCastHit> {
+        if max_toi < 0.0 {
+            return None;
+        }
+        let swept_aabb = shape.aabb(iso).swept(velocity * max_toi);
+        let mut candidates = Vec::new();
+        self.broadphase.query_aabb(swept_aabb, |ch| {
+            candidates.push(ch);
+            true
+        });
+
+        let mut best: Option<ShapeCastHit> = None;
+        let mut limit = max_toi;
+        for ch in candidates {
+            let Some(col) = self.colliders.get(ch.key()) else {
+                continue;
+            };
+            let Some(body) = self.bodies.get(col.body.key()) else {
+                continue;
+            };
+            if !filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                continue;
+            }
+            let target_iso = body.isometry().mul(col.local_isometry);
+            if let Some(res) = shape_cast_3d(shape, iso, velocity, &col.shape, target_iso, limit) {
+                limit = res.toi;
+                best = Some(ShapeCastHit {
+                    collider: ch,
+                    body: col.body,
+                    toi: res.toi,
+                    point: res.point,
+                    normal: res.normal,
+                });
+            }
+        }
+        best
+    }
+
+    /// Returns all colliders containing world-space `point` that match `filter`.
+    pub fn query_point(&self, point: Vec3, filter: QueryFilter) -> Vec<ColliderHandle> {
+        let mut out = Vec::new();
+        self.broadphase.query_point(point, |ch| {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if let Some(body) = self.bodies.get(col.body.key()) {
+                    if filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                        let iso = body.isometry().mul(col.local_isometry);
+                        if col.shape.contains_point(iso, point) {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            true
+        });
+        out
+    }
+
+    /// Returns all colliders whose world-space AABB overlaps `aabb` and match `filter`.
+    pub fn query_aabb(&self, aabb: Aabb, filter: QueryFilter) -> Vec<ColliderHandle> {
+        let mut out = Vec::new();
+        self.broadphase.query_aabb(aabb, |ch| {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if let Some(body) = self.bodies.get(col.body.key()) {
+                    if filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                        let iso = body.isometry().mul(col.local_isometry);
+                        if col.shape.aabb(iso).intersects(aabb) {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            true
+        });
+        out
+    }
+
+    /// Returns all colliders intersecting `shape` at `iso` that match `filter`.
+    pub fn overlap_shape(
+        &self,
+        shape: &Shape,
+        iso: Isometry,
+        filter: QueryFilter,
+    ) -> Vec<ColliderHandle> {
+        let aabb = shape.aabb(iso);
+        let mut out = Vec::new();
+        self.broadphase.query_aabb(aabb, |ch| {
+            if let Some(col) = self.colliders.get(ch.key()) {
+                if let Some(body) = self.bodies.get(col.body.key()) {
+                    if filter.matches(ch, col.body, body.body_type, col.groups, col.is_sensor) {
+                        let target_iso = body.isometry().mul(col.local_isometry);
+                        if shapes_overlap(shape, iso, &col.shape, target_iso) {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            true
+        });
+        out
+    }
+
+    /// Convenience helper calling [`CharacterController::move_shape`] against `self`.
+    pub fn move_character(
+        &self,
+        controller: &CharacterController,
+        shape: &Shape,
+        start_iso: Isometry,
+        desired_translation: Vec3,
+        filter: QueryFilter,
+    ) -> CharacterMovement {
+        controller.move_shape(self, shape, start_iso, desired_translation, filter)
+    }
+
+    #[cfg(feature = "serde")]
+    fn rebuild_broadphase(&mut self) {
+        self.broadphase.clear();
+        let entries: Vec<(ColliderHandle, Aabb)> = self
+            .colliders
+            .iter()
+            .filter_map(|(k, col)| {
+                let body = self.bodies.get(col.body.key())?;
+                let iso = body.isometry().mul(col.local_isometry);
+                Some((ColliderHandle(k), col.shape.aabb(iso)))
+            })
+            .collect();
+        for (ch, aabb) in entries {
+            let proxy = self.broadphase.insert(ch, aabb);
+            if let Some(col) = self.colliders.get_mut(ch.key()) {
+                col.bvh_proxy = proxy;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize)]
+struct WorldSnapshot {
+    gravity: Vec3,
+    config: SolverConfig,
+    bodies: SlotMap<RigidBody>,
+    colliders: SlotMap<Collider>,
+    joints: SlotMap<Joint>,
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for World {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let snap = WorldSnapshot {
+            gravity: self.gravity,
+            config: self.config,
+            bodies: self.bodies.clone(),
+            colliders: self.colliders.clone(),
+            joints: self.joints.clone(),
+        };
+        snap.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for World {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<World, D::Error> {
+        let snap = WorldSnapshot::deserialize(deserializer)?;
+        let mut world = World {
+            gravity: snap.gravity,
+            config: snap.config,
+            bodies: snap.bodies,
+            colliders: snap.colliders,
+            joints: snap.joints,
+            broadphase: Bvh::new(),
+            manifolds: HashMap::new(),
+            active_pairs: HashSet::new(),
+            active_sensors: HashSet::new(),
+            events: Vec::new(),
+        };
+        world.rebuild_broadphase();
+        Ok(world)
+    }
+}

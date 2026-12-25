@@ -1,0 +1,10 @@
+//! Curated re-exports of the most frequently used physics types.
+//!
+//! ```fero
+//! use physics::prelude::*;
+//! ```
+
+pub use crate::{
+    BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
+    CombineRule, JointHandle, JointMotor, Material, PhysicsError, QueryFilter, SolverConfig,
+};

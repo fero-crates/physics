@@ -1,0 +1,683 @@
+//! Optional `serde` `Serialize` and `Deserialize` implementations for 2D physics types.
+
+use math::Vec2;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{
+    BodyHandle, BodyType, ColliderHandle, CollisionGroups, JointMotor, Material,
+    d2::{
+        Aabb, CharacterCollision, CharacterController, CharacterMovement, Collider, Isometry,
+        Joint, JointKind, MassProperties, RayHit, RigidBody, Shape, ShapeCastHit,
+    },
+};
+
+#[derive(Serialize, Deserialize)]
+struct IsometryDto {
+    translation: Vec2,
+    rotation: f32,
+}
+
+impl Serialize for Isometry {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        IsometryDto {
+            translation: self.translation,
+            rotation: self.rotation,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Isometry {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Isometry, D::Error> {
+        let dto = IsometryDto::deserialize(d)?;
+        Ok(Isometry {
+            translation: dto.translation,
+            rotation: dto.rotation,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AabbDto {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl Serialize for Aabb {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AabbDto {
+            min: self.min,
+            max: self.max,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Aabb {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Aabb, D::Error> {
+        let dto = AabbDto::deserialize(d)?;
+        Ok(Aabb {
+            min: dto.min,
+            max: dto.max,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MassPropertiesDto {
+    mass: f32,
+    inv_mass: f32,
+    inertia: f32,
+    inv_inertia: f32,
+    local_com: Vec2,
+}
+
+impl Serialize for MassProperties {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        MassPropertiesDto {
+            mass: self.mass,
+            inv_mass: self.inv_mass,
+            inertia: self.inertia,
+            inv_inertia: self.inv_inertia,
+            local_com: self.local_com,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for MassProperties {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<MassProperties, D::Error> {
+        let dto = MassPropertiesDto::deserialize(d)?;
+        Ok(MassProperties {
+            mass: dto.mass,
+            inv_mass: dto.inv_mass,
+            inertia: dto.inertia,
+            inv_inertia: dto.inv_inertia,
+            local_com: dto.local_com,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum ShapeDto {
+    Circle {
+        radius: f32,
+    },
+    Box {
+        half_extents: Vec2,
+    },
+    Capsule {
+        half_height: f32,
+        radius: f32,
+    },
+    Segment {
+        a: Vec2,
+        b: Vec2,
+    },
+    ConvexPolygon {
+        vertices: Vec<Vec2>,
+        normals: Vec<Vec2>,
+    },
+    Compound {
+        parts: Vec<(Isometry, Shape)>,
+    },
+}
+
+impl Serialize for Shape {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dto = match self {
+            Shape::Circle { radius } => ShapeDto::Circle { radius: *radius },
+            Shape::Box { half_extents } => ShapeDto::Box {
+                half_extents: *half_extents,
+            },
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => ShapeDto::Capsule {
+                half_height: *half_height,
+                radius: *radius,
+            },
+            Shape::Segment { a, b } => ShapeDto::Segment { a: *a, b: *b },
+            Shape::ConvexPolygon { vertices, normals } => ShapeDto::ConvexPolygon {
+                vertices: vertices.clone(),
+                normals: normals.clone(),
+            },
+            Shape::Compound { parts } => ShapeDto::Compound {
+                parts: parts.clone(),
+            },
+        };
+        dto.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Shape, D::Error> {
+        Ok(match ShapeDto::deserialize(d)? {
+            ShapeDto::Circle { radius } => Shape::Circle { radius },
+            ShapeDto::Box { half_extents } => Shape::Box { half_extents },
+            ShapeDto::Capsule {
+                half_height,
+                radius,
+            } => Shape::Capsule {
+                half_height,
+                radius,
+            },
+            ShapeDto::Segment { a, b } => Shape::Segment { a, b },
+            ShapeDto::ConvexPolygon { vertices, normals } => {
+                Shape::ConvexPolygon { vertices, normals }
+            }
+            ShapeDto::Compound { parts } => Shape::Compound { parts },
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RigidBodyDto {
+    body_type: BodyType,
+    position: Vec2,
+    rotation: f32,
+    linear_velocity: Vec2,
+    angular_velocity: f32,
+    force: Vec2,
+    torque: f32,
+    linear_damping: f32,
+    angular_damping: f32,
+    gravity_scale: f32,
+    lock_rotation: bool,
+    ccd_enabled: bool,
+    can_sleep: bool,
+    sleeping: bool,
+    sleep_timer: f32,
+    mass_props: MassProperties,
+    custom_mass: Option<MassProperties>,
+    next_kinematic_pose: Option<Isometry>,
+    colliders: Vec<ColliderHandle>,
+    user_data: u64,
+}
+
+impl Serialize for RigidBody {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        RigidBodyDto {
+            body_type: self.body_type,
+            position: self.position,
+            rotation: self.rotation,
+            linear_velocity: self.linear_velocity,
+            angular_velocity: self.angular_velocity,
+            force: self.force,
+            torque: self.torque,
+            linear_damping: self.linear_damping,
+            angular_damping: self.angular_damping,
+            gravity_scale: self.gravity_scale,
+            lock_rotation: self.lock_rotation,
+            ccd_enabled: self.ccd_enabled,
+            can_sleep: self.can_sleep,
+            sleeping: self.sleeping,
+            sleep_timer: self.sleep_timer,
+            mass_props: self.mass_props,
+            custom_mass: self.custom_mass,
+            next_kinematic_pose: self.next_kinematic_pose,
+            colliders: self.colliders.clone(),
+            user_data: self.user_data,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RigidBody {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<RigidBody, D::Error> {
+        let dto = RigidBodyDto::deserialize(d)?;
+        Ok(RigidBody {
+            body_type: dto.body_type,
+            position: dto.position,
+            rotation: dto.rotation,
+            linear_velocity: dto.linear_velocity,
+            angular_velocity: dto.angular_velocity,
+            force: dto.force,
+            torque: dto.torque,
+            linear_damping: dto.linear_damping,
+            angular_damping: dto.angular_damping,
+            gravity_scale: dto.gravity_scale,
+            lock_rotation: dto.lock_rotation,
+            ccd_enabled: dto.ccd_enabled,
+            can_sleep: dto.can_sleep,
+            sleeping: dto.sleeping,
+            sleep_timer: dto.sleep_timer,
+            mass_props: dto.mass_props,
+            custom_mass: dto.custom_mass,
+            next_kinematic_pose: dto.next_kinematic_pose,
+            colliders: dto.colliders,
+            user_data: dto.user_data,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ColliderDto {
+    body: BodyHandle,
+    shape: Shape,
+    local_isometry: Isometry,
+    material: Material,
+    groups: CollisionGroups,
+    is_sensor: bool,
+    user_data: u64,
+}
+
+impl Serialize for Collider {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ColliderDto {
+            body: self.body,
+            shape: self.shape.clone(),
+            local_isometry: self.local_isometry,
+            material: self.material,
+            groups: self.groups,
+            is_sensor: self.is_sensor,
+            user_data: self.user_data,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Collider {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Collider, D::Error> {
+        let dto = ColliderDto::deserialize(d)?;
+        Ok(Collider {
+            body: dto.body,
+            shape: dto.shape,
+            local_isometry: dto.local_isometry,
+            material: dto.material,
+            groups: dto.groups,
+            is_sensor: dto.is_sensor,
+            bvh_proxy: -1,
+            user_data: dto.user_data,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum JointKindDto {
+    Distance {
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        rest_length: f32,
+        min_length: Option<f32>,
+        max_length: Option<f32>,
+    },
+    Revolute {
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        reference_angle: f32,
+        limits: Option<(f32, f32)>,
+        motor: Option<JointMotor>,
+    },
+    Fixed {
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        reference_angle: f32,
+    },
+    Prismatic {
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        local_axis_a: Vec2,
+        reference_angle: f32,
+        limits: Option<(f32, f32)>,
+        motor: Option<JointMotor>,
+    },
+    Spring {
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
+}
+
+impl Serialize for JointKind {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dto = match self {
+            JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                min_length,
+                max_length,
+            } => JointKindDto::Distance {
+                local_anchor_a: *local_anchor_a,
+                local_anchor_b: *local_anchor_b,
+                rest_length: *rest_length,
+                min_length: *min_length,
+                max_length: *max_length,
+            },
+            JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+                limits,
+                motor,
+            } => JointKindDto::Revolute {
+                local_anchor_a: *local_anchor_a,
+                local_anchor_b: *local_anchor_b,
+                reference_angle: *reference_angle,
+                limits: *limits,
+                motor: *motor,
+            },
+            JointKind::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            } => JointKindDto::Fixed {
+                local_anchor_a: *local_anchor_a,
+                local_anchor_b: *local_anchor_b,
+                reference_angle: *reference_angle,
+            },
+            JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                limits,
+                motor,
+            } => JointKindDto::Prismatic {
+                local_anchor_a: *local_anchor_a,
+                local_anchor_b: *local_anchor_b,
+                local_axis_a: *local_axis_a,
+                reference_angle: *reference_angle,
+                limits: *limits,
+                motor: *motor,
+            },
+            JointKind::Spring {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                stiffness,
+                damping,
+            } => JointKindDto::Spring {
+                local_anchor_a: *local_anchor_a,
+                local_anchor_b: *local_anchor_b,
+                rest_length: *rest_length,
+                stiffness: *stiffness,
+                damping: *damping,
+            },
+        };
+        dto.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for JointKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<JointKind, D::Error> {
+        Ok(match JointKindDto::deserialize(d)? {
+            JointKindDto::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                min_length,
+                max_length,
+            } => JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                min_length,
+                max_length,
+            },
+            JointKindDto::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+                limits,
+                motor,
+            } => JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+                limits,
+                motor,
+            },
+            JointKindDto::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            } => JointKind::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            },
+            JointKindDto::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                limits,
+                motor,
+            } => JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                limits,
+                motor,
+            },
+            JointKindDto::Spring {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                stiffness,
+                damping,
+            } => JointKind::Spring {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                stiffness,
+                damping,
+            },
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct JointDto {
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    kind: JointKind,
+    collide_connected: bool,
+    enabled: bool,
+    user_data: u64,
+}
+
+impl Serialize for Joint {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        JointDto {
+            body_a: self.body_a,
+            body_b: self.body_b,
+            kind: self.kind.clone(),
+            collide_connected: self.collide_connected,
+            enabled: self.enabled,
+            user_data: self.user_data,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Joint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Joint, D::Error> {
+        let dto = JointDto::deserialize(d)?;
+        Ok(Joint {
+            body_a: dto.body_a,
+            body_b: dto.body_b,
+            kind: dto.kind,
+            collide_connected: dto.collide_connected,
+            enabled: dto.enabled,
+            user_data: dto.user_data,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RayHitDto {
+    collider: ColliderHandle,
+    body: BodyHandle,
+    toi: f32,
+    point: Vec2,
+    normal: Vec2,
+}
+
+impl Serialize for RayHit {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        RayHitDto {
+            collider: self.collider,
+            body: self.body,
+            toi: self.toi,
+            point: self.point,
+            normal: self.normal,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RayHit {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<RayHit, D::Error> {
+        let dto = RayHitDto::deserialize(d)?;
+        Ok(RayHit {
+            collider: dto.collider,
+            body: dto.body,
+            toi: dto.toi,
+            point: dto.point,
+            normal: dto.normal,
+        })
+    }
+}
+
+impl Serialize for ShapeCastHit {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        RayHitDto {
+            collider: self.collider,
+            body: self.body,
+            toi: self.toi,
+            point: self.point,
+            normal: self.normal,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ShapeCastHit {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ShapeCastHit, D::Error> {
+        let dto = RayHitDto::deserialize(d)?;
+        Ok(ShapeCastHit {
+            collider: dto.collider,
+            body: dto.body,
+            toi: dto.toi,
+            point: dto.point,
+            normal: dto.normal,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CharacterCollisionDto {
+    collider: ColliderHandle,
+    body: BodyHandle,
+    point: Vec2,
+    normal: Vec2,
+}
+
+impl Serialize for CharacterCollision {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        CharacterCollisionDto {
+            collider: self.collider,
+            body: self.body,
+            point: self.point,
+            normal: self.normal,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CharacterCollision {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CharacterCollision, D::Error> {
+        let dto = CharacterCollisionDto::deserialize(d)?;
+        Ok(CharacterCollision {
+            collider: dto.collider,
+            body: dto.body,
+            point: dto.point,
+            normal: dto.normal,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CharacterMovementDto {
+    translation: Vec2,
+    grounded: bool,
+    sliding_down_slope: bool,
+    hit_ceiling: bool,
+    ground_normal: Option<Vec2>,
+    collisions: Vec<CharacterCollision>,
+}
+
+impl Serialize for CharacterMovement {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        CharacterMovementDto {
+            translation: self.translation,
+            grounded: self.grounded,
+            sliding_down_slope: self.sliding_down_slope,
+            hit_ceiling: self.hit_ceiling,
+            ground_normal: self.ground_normal,
+            collisions: self.collisions.clone(),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CharacterMovement {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CharacterMovement, D::Error> {
+        let dto = CharacterMovementDto::deserialize(d)?;
+        Ok(CharacterMovement {
+            translation: dto.translation,
+            grounded: dto.grounded,
+            sliding_down_slope: dto.sliding_down_slope,
+            hit_ceiling: dto.hit_ceiling,
+            ground_normal: dto.ground_normal,
+            collisions: dto.collisions,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CharacterControllerDto {
+    up: Vec2,
+    skin_width: f32,
+    max_slope_climb_angle: f32,
+    min_slope_slide_angle: f32,
+    step_height: f32,
+    snap_to_ground: f32,
+    max_slides: usize,
+}
+
+impl Serialize for CharacterController {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        CharacterControllerDto {
+            up: self.up,
+            skin_width: self.skin_width,
+            max_slope_climb_angle: self.max_slope_climb_angle,
+            min_slope_slide_angle: self.min_slope_slide_angle,
+            step_height: self.step_height,
+            snap_to_ground: self.snap_to_ground,
+            max_slides: self.max_slides,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CharacterController {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CharacterController, D::Error> {
+        let dto = CharacterControllerDto::deserialize(d)?;
+        Ok(CharacterController {
+            up: dto.up,
+            skin_width: dto.skin_width,
+            max_slope_climb_angle: dto.max_slope_climb_angle,
+            min_slope_slide_angle: dto.min_slope_slide_angle,
+            step_height: dto.step_height,
+            snap_to_ground: dto.snap_to_ground,
+            max_slides: dto.max_slides,
+        })
+    }
+}

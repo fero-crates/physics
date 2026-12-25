@@ -1,0 +1,334 @@
+//! 2D joint constraints: distance, revolute (hinge), fixed, prismatic (slider), and spring.
+
+use math::Vec2;
+
+use crate::{BodyHandle, JointMotor};
+
+/// Constraint type and parameters for a 2D [`Joint`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum JointKind {
+    /// Maintains a target distance (or distance range) between two body-local anchor points.
+    Distance {
+        /// Anchor point in body A's local space.
+        local_anchor_a: Vec2,
+        /// Anchor point in body B's local space.
+        local_anchor_b: Vec2,
+        /// Target rest distance when neither `min_length` nor `max_length` is set.
+        rest_length: f32,
+        /// Optional minimum allowed distance.
+        min_length: Option<f32>,
+        /// Optional maximum allowed distance.
+        max_length: Option<f32>,
+    },
+    /// Pins two anchor points together while allowing free rotation around the pin, with optional
+    /// angle limits and motor drive.
+    Revolute {
+        /// Pin anchor in body A's local space.
+        local_anchor_a: Vec2,
+        /// Pin anchor in body B's local space.
+        local_anchor_b: Vec2,
+        /// Reference relative angle (`rot_b - rot_a`) representing zero hinge angle.
+        reference_angle: f32,
+        /// Optional `(min_angle, max_angle)` rotational limits in radians.
+        limits: Option<(f32, f32)>,
+        /// Optional rotational motor.
+        motor: Option<JointMotor>,
+    },
+    /// Rigidly locks both relative position and relative rotation between two bodies.
+    Fixed {
+        /// Anchor point in body A's local space.
+        local_anchor_a: Vec2,
+        /// Anchor point in body B's local space.
+        local_anchor_b: Vec2,
+        /// Target relative angle (`rot_b - rot_a`).
+        reference_angle: f32,
+    },
+    /// Constrains relative motion to slide along a single axis fixed in body A, with optional
+    /// travel limits and linear motor.
+    Prismatic {
+        /// Anchor point in body A's local space.
+        local_anchor_a: Vec2,
+        /// Anchor point in body B's local space.
+        local_anchor_b: Vec2,
+        /// Unit sliding axis in body A's local space.
+        local_axis_a: Vec2,
+        /// Target relative angle (`rot_b - rot_a`).
+        reference_angle: f32,
+        /// Optional `(min_translation, max_translation)` travel limits along the axis.
+        limits: Option<(f32, f32)>,
+        /// Optional linear motor along the sliding axis.
+        motor: Option<JointMotor>,
+    },
+    /// Soft damped Hooke's-law spring connecting two anchor points.
+    Spring {
+        /// Anchor point in body A's local space.
+        local_anchor_a: Vec2,
+        /// Anchor point in body B's local space.
+        local_anchor_b: Vec2,
+        /// Natural unloaded spring length.
+        rest_length: f32,
+        /// Spring stiffness constant `k` (N/m).
+        stiffness: f32,
+        /// Velocity damping coefficient `c` (N*s/m).
+        damping: f32,
+    },
+}
+
+/// A 2D joint constraint connecting two rigid bodies in a [`World`](crate::d2::World).
+#[derive(Clone, Debug)]
+pub struct Joint {
+    pub(crate) body_a: BodyHandle,
+    pub(crate) body_b: BodyHandle,
+    pub(crate) kind: JointKind,
+    pub(crate) collide_connected: bool,
+    pub(crate) enabled: bool,
+    /// Arbitrary 64-bit application identifier attached to this joint.
+    pub user_data: u64,
+}
+
+impl Joint {
+    /// Creates a rigid distance joint keeping `local_anchor_a` and `local_anchor_b` at
+    /// `rest_length` apart.
+    pub fn distance(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        rest_length: f32,
+    ) -> Joint {
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length: rest_length.max(0.0),
+                min_length: None,
+                max_length: None,
+            },
+        )
+    }
+
+    /// Creates a distance joint clamped to `[min_length, max_length]` (e.g., a rope with
+    /// `min_length = 0.0`).
+    pub fn distance_range(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        min_length: f32,
+        max_length: f32,
+    ) -> Joint {
+        let min_l = min_length.max(0.0);
+        let max_l = max_length.max(min_l);
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length: 0.5 * (min_l + max_l),
+                min_length: Some(min_l),
+                max_length: Some(max_l),
+            },
+        )
+    }
+
+    /// Creates a revolute (pin / hinge) joint connecting `local_anchor_a` and `local_anchor_b`.
+    pub fn revolute(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+    ) -> Joint {
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle: 0.0,
+                limits: None,
+                motor: None,
+            },
+        )
+    }
+
+    /// Creates a fixed (weld) joint locking relative translation and `reference_angle`.
+    pub fn fixed(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        reference_angle: f32,
+    ) -> Joint {
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            },
+        )
+    }
+
+    /// Creates a prismatic (slider) joint allowing translation along `local_axis_a`.
+    pub fn prismatic(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        local_axis_a: Vec2,
+    ) -> Joint {
+        let axis = local_axis_a.try_normalize().unwrap_or(Vec2::X);
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a: axis,
+                reference_angle: 0.0,
+                limits: None,
+                motor: None,
+            },
+        )
+    }
+
+    /// Creates a damped Hooke's-law spring joint.
+    pub fn spring(
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        local_anchor_a: Vec2,
+        local_anchor_b: Vec2,
+        rest_length: f32,
+        stiffness: f32,
+        damping: f32,
+    ) -> Joint {
+        Joint::new(
+            body_a,
+            body_b,
+            JointKind::Spring {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length: rest_length.max(0.0),
+                stiffness: stiffness.max(0.0),
+                damping: damping.max(0.0),
+            },
+        )
+    }
+
+    /// Creates a joint from an explicit [`JointKind`].
+    pub fn new(body_a: BodyHandle, body_b: BodyHandle, kind: JointKind) -> Joint {
+        Joint {
+            body_a,
+            body_b,
+            kind,
+            collide_connected: false,
+            enabled: true,
+            user_data: 0,
+        }
+    }
+
+    /// Builder: sets rotational or translational limits on revolute/prismatic joints.
+    pub fn with_limits(mut self, min: f32, max: f32) -> Joint {
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        match &mut self.kind {
+            JointKind::Revolute { limits, .. } => *limits = Some((lo, hi)),
+            JointKind::Prismatic { limits, .. } => *limits = Some((lo, hi)),
+            _ => {}
+        }
+        self
+    }
+
+    /// Builder: attaches a [`JointMotor`] to a revolute or prismatic joint.
+    pub fn with_motor(mut self, motor: JointMotor) -> Joint {
+        match &mut self.kind {
+            JointKind::Revolute { motor: m, .. } => *m = Some(motor),
+            JointKind::Prismatic { motor: m, .. } => *m = Some(motor),
+            _ => {}
+        }
+        self
+    }
+
+    /// Builder: sets the reference angle for revolute, fixed, or prismatic joints.
+    pub fn with_reference_angle(mut self, angle: f32) -> Joint {
+        match &mut self.kind {
+            JointKind::Revolute {
+                reference_angle, ..
+            }
+            | JointKind::Fixed {
+                reference_angle, ..
+            }
+            | JointKind::Prismatic {
+                reference_angle, ..
+            } => *reference_angle = angle,
+            _ => {}
+        }
+        self
+    }
+
+    /// Builder: controls whether the two connected bodies may collide with each other.
+    #[inline]
+    pub fn with_collide_connected(mut self, collide: bool) -> Joint {
+        self.collide_connected = collide;
+        self
+    }
+
+    /// Builder: enables or disables this joint.
+    #[inline]
+    pub fn with_enabled(mut self, enabled: bool) -> Joint {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Builder: sets application `user_data`.
+    #[inline]
+    pub fn with_user_data(mut self, user_data: u64) -> Joint {
+        self.user_data = user_data;
+        self
+    }
+
+    /// Returns handle to body A.
+    #[inline]
+    pub fn body_a(&self) -> BodyHandle {
+        self.body_a
+    }
+
+    /// Returns handle to body B.
+    #[inline]
+    pub fn body_b(&self) -> BodyHandle {
+        self.body_b
+    }
+
+    /// Returns a reference to this joint's [`JointKind`].
+    #[inline]
+    pub fn kind(&self) -> &JointKind {
+        &self.kind
+    }
+
+    /// Returns a mutable reference to this joint's [`JointKind`].
+    #[inline]
+    pub fn kind_mut(&mut self) -> &mut JointKind {
+        &mut self.kind
+    }
+
+    /// Returns whether connected bodies are allowed to collide.
+    #[inline]
+    pub fn collide_connected(&self) -> bool {
+        self.collide_connected
+    }
+
+    /// Returns whether this joint is enabled.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Enables or disables this joint.
+    #[inline]
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+}

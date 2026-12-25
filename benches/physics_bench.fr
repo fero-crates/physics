@@ -1,0 +1,136 @@
+//! Benchmarks covering 2D and 3D simulation stepping and BVH raycasts.
+
+#[cfg(feature = "2d")]
+#[bench]
+fn step_2d_64_boxes(b: &mut std::bench::Bencher) {
+    use math::Vec2;
+    use physics::d2::{Collider, RigidBody, Shape, World};
+
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec2::new(0.0, -1.0)));
+    world
+        .add_collider(floor, Collider::new(Shape::cuboid(40.0, 1.0).unwrap()))
+        .unwrap();
+
+    for i in 0..64 {
+        let col = (i % 8) as f32;
+        let row = (i / 8) as f32;
+        let body = world.add_body(
+            RigidBody::dynamic()
+                .with_position(Vec2::new((col - 3.5) * 1.1, 0.55 + row * 1.05))
+                .with_can_sleep(false),
+        );
+        world
+            .add_collider(body, Collider::new(Shape::cuboid(0.5, 0.5).unwrap()))
+            .unwrap();
+    }
+
+    b.iter(|| {
+        world.step(1.0 / 60.0);
+        std::bench::black_box(world.body_count())
+    });
+}
+
+#[cfg(feature = "2d")]
+#[bench]
+fn raycast_2d_200_colliders(b: &mut std::bench::Bencher) {
+    use math::Vec2;
+    use physics::{
+        QueryFilter,
+        d2::{Collider, RigidBody, Shape, World},
+    };
+
+    let mut world = World::new();
+    for i in 0..200 {
+        let x = (i % 20) as f32 * 2.5;
+        let y = (i / 20) as f32 * 2.5;
+        let body = world.add_body(RigidBody::static_body().with_position(Vec2::new(x, y)));
+        world
+            .add_collider(body, Collider::new(Shape::circle(0.6).unwrap()))
+            .unwrap();
+    }
+
+    b.iter(|| {
+        let mut hits = 0usize;
+        for j in 0..50 {
+            let y = (j as f32) * 0.5;
+            if world
+                .ray_cast(Vec2::new(-5.0, y), Vec2::X, 60.0, QueryFilter::all())
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+        std::bench::black_box(hits)
+    });
+}
+
+#[cfg(feature = "3d")]
+#[bench]
+fn step_3d_36_boxes(b: &mut std::bench::Bencher) {
+    use math::Vec3;
+    use physics::d3::{Collider, RigidBody, Shape, World};
+
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(40.0, 1.0, 40.0).unwrap()),
+        )
+        .unwrap();
+
+    for i in 0..36 {
+        let x = (i % 3) as f32 * 1.2 - 1.2;
+        let z = ((i / 3) % 3) as f32 * 1.2 - 1.2;
+        let y = 0.55 + (i / 9) as f32 * 1.05;
+        let body = world.add_body(
+            RigidBody::dynamic()
+                .with_position(Vec3::new(x, y, z))
+                .with_can_sleep(false),
+        );
+        world
+            .add_collider(body, Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap()))
+            .unwrap();
+    }
+
+    b.iter(|| {
+        world.step(1.0 / 60.0);
+        std::bench::black_box(world.body_count())
+    });
+}
+
+#[cfg(feature = "3d")]
+#[bench]
+fn raycast_3d_200_colliders(b: &mut std::bench::Bencher) {
+    use math::Vec3;
+    use physics::{
+        QueryFilter,
+        d3::{Collider, RigidBody, Shape, World},
+    };
+
+    let mut world = World::new();
+    for i in 0..200 {
+        let x = (i % 10) as f32 * 2.5;
+        let y = ((i / 10) % 5) as f32 * 2.5;
+        let z = (i / 50) as f32 * 2.5;
+        let body = world.add_body(RigidBody::static_body().with_position(Vec3::new(x, y, z)));
+        world
+            .add_collider(body, Collider::new(Shape::sphere(0.6).unwrap()))
+            .unwrap();
+    }
+
+    b.iter(|| {
+        let mut hits = 0usize;
+        for j in 0..50 {
+            let y = (j as f32) * 0.25;
+            if world
+                .ray_cast(Vec3::new(-5.0, y, 2.5), Vec3::X, 40.0, QueryFilter::all())
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+        std::bench::black_box(hits)
+    });
+}

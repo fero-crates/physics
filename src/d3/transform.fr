@@ -1,0 +1,310 @@
+//! 3D rigid transforms ([`Isometry`]) and axis-aligned bounding boxes ([`Aabb`]).
+
+use math::{Quat, Vec3};
+
+/// A 3D rigid-body transform consisting of a translation and a unit quaternion orientation.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Isometry {
+    /// World or local translation offset.
+    pub translation: Vec3,
+    /// Unit quaternion orientation.
+    pub rotation: Quat,
+}
+
+impl Default for Isometry {
+    fn default() -> Isometry {
+        Isometry::IDENTITY
+    }
+}
+
+impl Isometry {
+    /// The identity transform (zero translation, identity rotation).
+    pub const IDENTITY: Isometry = Isometry {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+    };
+
+    /// Creates a 3D rigid transform from `translation` and `rotation` (normalized automatically).
+    #[inline]
+    pub fn new(translation: Vec3, rotation: Quat) -> Isometry {
+        let rot = if rotation.length_squared() > 1e-10 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        Isometry {
+            translation,
+            rotation: rot,
+        }
+    }
+
+    /// Creates a pure translation transform with identity rotation.
+    #[inline]
+    pub const fn from_translation(translation: Vec3) -> Isometry {
+        Isometry {
+            translation,
+            rotation: Quat::IDENTITY,
+        }
+    }
+
+    /// Creates a pure rotation transform around the origin.
+    #[inline]
+    pub fn from_rotation(rotation: Quat) -> Isometry {
+        Isometry::new(Vec3::ZERO, rotation)
+    }
+
+    /// Rotates direction vector `v` by `self.rotation`.
+    #[inline]
+    pub fn rotate_vec(self, v: Vec3) -> Vec3 {
+        self.rotation.mul_vec3(v)
+    }
+
+    /// Rotates direction vector `v` by the inverse (conjugate) of `self.rotation`.
+    #[inline]
+    pub fn inverse_rotate_vec(self, v: Vec3) -> Vec3 {
+        self.rotation.conjugate().mul_vec3(v)
+    }
+
+    /// Transforms a local-space point into parent/world space.
+    #[inline]
+    pub fn transform_point(self, p: Vec3) -> Vec3 {
+        self.translation + self.rotate_vec(p)
+    }
+
+    /// Transforms a world-space point into local space.
+    #[inline]
+    pub fn inverse_transform_point(self, p: Vec3) -> Vec3 {
+        self.inverse_rotate_vec(p - self.translation)
+    }
+
+    /// Composes `self` followed by `rhs` (`self * rhs`).
+    #[inline]
+    pub fn mul(self, rhs: Isometry) -> Isometry {
+        Isometry {
+            translation: self.transform_point(rhs.translation),
+            rotation: (self.rotation * rhs.rotation).normalize(),
+        }
+    }
+
+    /// Returns the inverse transform such that `self.mul(self.inverse()) == IDENTITY`.
+    #[inline]
+    pub fn inverse(self) -> Isometry {
+        let inv_rot = self.rotation.conjugate();
+        Isometry {
+            translation: inv_rot.mul_vec3(-self.translation),
+            rotation: inv_rot,
+        }
+    }
+}
+
+/// A 3D axis-aligned bounding box (`[min, max]`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Aabb {
+    /// Minimum `(x, y, z)` corner.
+    pub min: Vec3,
+    /// Maximum `(x, y, z)` corner.
+    pub max: Vec3,
+}
+
+impl Default for Aabb {
+    fn default() -> Aabb {
+        Aabb::EMPTY
+    }
+}
+
+impl Aabb {
+    /// An inverted empty bounding box suitable as the identity for [`Aabb::union`].
+    pub const EMPTY: Aabb = Aabb {
+        min: Vec3::MAX,
+        max: Vec3::MIN,
+    };
+
+    /// Creates an AABB from minimum and maximum corners.
+    #[inline]
+    pub const fn from_min_max(min: Vec3, max: Vec3) -> Aabb {
+        Aabb { min, max }
+    }
+
+    /// Creates an AABB from its center and half-extents.
+    #[inline]
+    pub fn from_center_half_extents(center: Vec3, half_extents: Vec3) -> Aabb {
+        Aabb {
+            min: center - half_extents,
+            max: center + half_extents,
+        }
+    }
+
+    /// Returns the center point of the AABB.
+    #[inline]
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Returns the half-extents of the AABB.
+    #[inline]
+    pub fn half_extents(self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// Returns the full extents `(width, height, depth)`.
+    #[inline]
+    pub fn extents(self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// Returns the surface area (used as the 3D SAH cost metric in the BVH).
+    #[inline]
+    pub fn surface_area(self) -> f32 {
+        let e = self.extents();
+        2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)
+    }
+
+    /// Returns `true` if `point` lies inside or on the boundary of this AABB.
+    #[inline]
+    pub fn contains_point(self, point: Vec3) -> bool {
+        point.x >= self.min.x
+            && point.x <= self.max.x
+            && point.y >= self.min.y
+            && point.y <= self.max.y
+            && point.z >= self.min.z
+            && point.z <= self.max.z
+    }
+
+    /// Returns `true` if `other` is fully enclosed within `self`.
+    #[inline]
+    pub fn contains_aabb(self, other: Aabb) -> bool {
+        self.min.x <= other.min.x
+            && self.min.y <= other.min.y
+            && self.min.z <= other.min.z
+            && self.max.x >= other.max.x
+            && self.max.y >= other.max.y
+            && self.max.z >= other.max.z
+    }
+
+    /// Returns `true` if `self` and `other` overlap (including touching boundaries).
+    #[inline]
+    pub fn intersects(self, other: Aabb) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    /// Returns the tightest AABB enclosing both `self` and `other`.
+    #[inline]
+    pub fn union(self, other: Aabb) -> Aabb {
+        Aabb {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Expands this AABB outward by `margin` on every face.
+    #[inline]
+    pub fn expanded(self, margin: f32) -> Aabb {
+        let m = Vec3::splat(margin);
+        Aabb {
+            min: self.min - m,
+            max: self.max + m,
+        }
+    }
+
+    /// Expands this AABB to cover linear displacement `delta`.
+    #[inline]
+    pub fn swept(self, delta: Vec3) -> Aabb {
+        Aabb {
+            min: self.min.min(self.min + delta),
+            max: self.max.max(self.max + delta),
+        }
+    }
+
+    /// Tests a ray `origin + t * dir` for `t in [0, max_toi]` against this AABB.
+    ///
+    /// Returns the entry parameter `t_min` if hit.
+    #[inline]
+    pub fn ray_intersect(self, origin: Vec3, dir: Vec3, max_toi: f32) -> Option<f32> {
+        let mut tmin = 0.0f32;
+        let mut tmax = max_toi;
+
+        let axes = [
+            (origin.x, dir.x, self.min.x, self.max.x),
+            (origin.y, dir.y, self.min.y, self.max.y),
+            (origin.z, dir.z, self.min.z, self.max.z),
+        ];
+        for (o, d, lo, hi) in axes {
+            if d.abs() < 1e-12 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv_d = 1.0 / d;
+                let mut t1 = (lo - o) * inv_d;
+                let mut t2 = (hi - o) * inv_d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+        Some(tmin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isometry_3d_roundtrip_and_composition() {
+        let rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let iso_a = Isometry::new(Vec3::new(1.0, 2.0, -3.0), rot);
+        let p = Vec3::new(2.0, -1.0, 0.5);
+        let wp = iso_a.transform_point(p);
+        assert!((iso_a.inverse_transform_point(wp) - p).length() < 1e-5);
+
+        let v = Vec3::X;
+        let rv = iso_a.rotate_vec(v);
+        assert!((iso_a.inverse_rotate_vec(rv) - v).length() < 1e-5);
+
+        let iso_b = Isometry::from_rotation(Quat::from_rotation_x(0.4));
+        let composed = iso_a.mul(iso_b);
+        let id = composed.mul(composed.inverse());
+        assert!(id.translation.length() < 1e-5);
+        assert!(id.rotation.abs_diff_eq(Quat::IDENTITY, 1e-5));
+    }
+
+    #[test]
+    fn aabb_3d_operations() {
+        let a = Aabb::from_center_half_extents(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 0.5, 2.0));
+        assert_eq!(a.center(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(a.half_extents(), Vec3::new(1.0, 0.5, 2.0));
+        assert_eq!(a.extents(), Vec3::new(2.0, 1.0, 4.0));
+        assert!((a.surface_area() - 28.0).abs() < 1e-5);
+        assert!(a.contains_point(Vec3::new(1.0, 2.0, 4.0)));
+        assert!(!a.contains_point(Vec3::new(5.0, 2.0, 3.0)));
+
+        let expanded = a.expanded(0.5);
+        assert!(expanded.contains_aabb(a));
+        assert!(!a.contains_aabb(expanded));
+
+        let b = Aabb::from_min_max(Vec3::new(4.0, 2.0, 2.0), Vec3::new(5.0, 3.0, 4.0));
+        assert!(!a.intersects(b));
+        let u = a.union(b);
+        assert!(u.contains_aabb(a) && u.contains_aabb(b));
+        assert!(a.swept(Vec3::new(3.0, 0.0, 0.0)).intersects(b));
+
+        let t = a
+            .ray_intersect(Vec3::new(-2.0, 2.0, 3.0), Vec3::X, 10.0)
+            .unwrap();
+        assert!((t - 2.0).abs() < 1e-5);
+        assert!(a
+            .ray_intersect(Vec3::new(-2.0, 5.0, 3.0), Vec3::X, 10.0)
+            .is_none());
+    }
+}

@@ -1,0 +1,1314 @@
+//! 3D narrowphase collision detection: analytic fast paths, 15-axis Box-Box SAT + polygon
+//! clipping, 3D GJK/EPA, triangle mesh collision, compound shapes, and 3D TOI shape-casts.
+
+use math::{Mat3, Vec3};
+
+use crate::d3::{
+    shape::{Shape, closest_point_on_triangle},
+    transform::{Aabb, Isometry},
+};
+
+/// A single contact point within a 3D [`ContactManifold`].
+#[derive(Clone, Debug)]
+pub(crate) struct ContactPoint {
+    pub(crate) world_a: Vec3,
+    pub(crate) world_b: Vec3,
+    pub(crate) local_a: Vec3,
+    pub(crate) local_b: Vec3,
+    pub(crate) penetration: f32,
+    pub(crate) normal_impulse: f32,
+    pub(crate) tangent_impulse: [f32; 2],
+    pub(crate) feature_id: u32,
+}
+
+/// Persistent 3D contact manifold between two colliders `(A, B)`.
+///
+/// Convention: `normal` always points from A toward B.
+#[derive(Clone, Debug)]
+pub(crate) struct ContactManifold {
+    pub(crate) normal: Vec3,
+    pub(crate) points: Vec<ContactPoint>,
+}
+
+/// Result of a 3D shape-cast / TOI sweep.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ToiResult {
+    pub(crate) toi: f32,
+    pub(crate) point: Vec3,
+    /// Unit normal pointing away from the target shape (toward the sweeping shape).
+    pub(crate) normal: Vec3,
+}
+
+/// Computes a 3D contact manifold between `shape_a` at `iso_a` and `shape_b` at `iso_b`.
+///
+/// Convention: `normal` points from A toward B.
+pub(crate) fn collide_shapes(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    if let Shape::Compound { parts } = shape_a {
+        return collide_compound_first(parts, iso_a, shape_b, iso_b);
+    }
+    if let Shape::Compound { parts } = shape_b {
+        return collide_compound_first(parts, iso_b, shape_a, iso_a).map(flip_manifold);
+    }
+    if let Shape::TriangleMesh { vertices, indices } = shape_b {
+        return convex_vs_trimesh(shape_a, iso_a, vertices, indices, iso_b);
+    }
+    if let Shape::TriangleMesh { vertices, indices } = shape_a {
+        return convex_vs_trimesh(shape_b, iso_b, vertices, indices, iso_a).map(flip_manifold);
+    }
+
+    match (shape_a, shape_b) {
+        (Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
+            sphere_vs_sphere(iso_a.translation, *ra, iso_b.translation, *rb, iso_a, iso_b)
+        }
+        (Shape::Sphere { radius }, Shape::Box { half_extents }) => {
+            sphere_vs_box(iso_a, *radius, iso_b, *half_extents)
+        }
+        (Shape::Box { half_extents }, Shape::Sphere { radius }) => {
+            sphere_vs_box(iso_b, *radius, iso_a, *half_extents).map(flip_manifold)
+        }
+        (
+            Shape::Sphere { radius: ra },
+            Shape::Capsule {
+                half_height,
+                radius: rb,
+            },
+        ) => sphere_vs_capsule(iso_a, *ra, iso_b, *half_height, *rb),
+        (
+            Shape::Capsule {
+                half_height,
+                radius: ra,
+            },
+            Shape::Sphere { radius: rb },
+        ) => sphere_vs_capsule(iso_b, *rb, iso_a, *half_height, *ra).map(flip_manifold),
+        (
+            Shape::Capsule {
+                half_height: ha,
+                radius: ra,
+            },
+            Shape::Capsule {
+                half_height: hb,
+                radius: rb,
+            },
+        ) => capsule_vs_capsule(iso_a, *ha, *ra, iso_b, *hb, *rb),
+        (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
+            box_vs_box(iso_a, *ha, iso_b, *hb)
+        }
+        (
+            Shape::Capsule {
+                half_height,
+                radius,
+            },
+            Shape::Box { half_extents },
+        ) => capsule_vs_box(iso_a, *half_height, *radius, iso_b, *half_extents),
+        (
+            Shape::Box { half_extents },
+            Shape::Capsule {
+                half_height,
+                radius,
+            },
+        ) => capsule_vs_box(iso_b, *half_height, *radius, iso_a, *half_extents).map(flip_manifold),
+        _ => gjk_epa_manifold_3d(shape_a, iso_a, shape_b, iso_b),
+    }
+}
+
+/// Fast 3D overlap predicate.
+pub(crate) fn shapes_overlap(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> bool {
+    collide_shapes(shape_a, iso_a, shape_b, iso_b).is_some()
+}
+
+fn flip_manifold(mut m: ContactManifold) -> ContactManifold {
+    m.normal = -m.normal;
+    for p in &mut m.points {
+        std::mem::swap(&mut p.world_a, &mut p.world_b);
+        std::mem::swap(&mut p.local_a, &mut p.local_b);
+    }
+    m
+}
+
+fn make_contact(
+    world_a: Vec3,
+    world_b: Vec3,
+    iso_a: Isometry,
+    iso_b: Isometry,
+    penetration: f32,
+    feature_id: u32,
+) -> ContactPoint {
+    ContactPoint {
+        world_a,
+        world_b,
+        local_a: iso_a.inverse_transform_point(world_a),
+        local_b: iso_b.inverse_transform_point(world_b),
+        penetration,
+        normal_impulse: 0.0,
+        tangent_impulse: [0.0, 0.0],
+        feature_id,
+    }
+}
+
+fn collide_compound_first(
+    parts_a: &[(Isometry, Shape)],
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let mut best_normal = Vec3::Y;
+    let mut deepest = 0.0f32;
+    let mut all_points = Vec::new();
+
+    for (idx, (local_iso, child)) in parts_a.iter().enumerate() {
+        let child_iso = iso_a.mul(*local_iso);
+        if let Some(m) = collide_shapes(child, child_iso, shape_b, iso_b) {
+            for mut pt in m.points {
+                if pt.penetration > deepest {
+                    deepest = pt.penetration;
+                    best_normal = m.normal;
+                }
+                pt.local_a = iso_a.inverse_transform_point(pt.world_a);
+                pt.local_b = iso_b.inverse_transform_point(pt.world_b);
+                pt.feature_id = ((idx as u32) << 16) ^ pt.feature_id;
+                all_points.push(pt);
+            }
+        }
+    }
+
+    if all_points.is_empty() {
+        return None;
+    }
+
+    let reduced = reduce_manifold_points(all_points, best_normal);
+    Some(ContactManifold {
+        normal: best_normal,
+        points: reduced,
+    })
+}
+
+fn sphere_vs_sphere(
+    center_a: Vec3,
+    ra: f32,
+    center_b: Vec3,
+    rb: f32,
+    iso_a: Isometry,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let diff = center_b - center_a;
+    let dist_sq = diff.length_squared();
+    let r_sum = ra + rb;
+    if dist_sq > r_sum * r_sum {
+        return None;
+    }
+    let dist = dist_sq.sqrt();
+    let normal = if dist > 1e-6 { diff / dist } else { Vec3::Y };
+    let penetration = r_sum - dist;
+    let world_a = center_a + normal * ra;
+    let world_b = center_b - normal * rb;
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, world_b, iso_a, iso_b, penetration, 1)],
+    })
+}
+
+fn sphere_vs_box(
+    iso_a: Isometry,
+    radius: f32,
+    iso_b: Isometry,
+    half: Vec3,
+) -> Option<ContactManifold> {
+    let local_c = iso_b.inverse_transform_point(iso_a.translation);
+    let clamped = local_c.clamp(-half, half);
+    let diff = local_c - clamped;
+    let dist_sq = diff.length_squared();
+
+    if dist_sq > radius * radius {
+        return None;
+    }
+
+    let (local_normal, penetration, local_b) = if dist_sq > 1e-10 {
+        let dist = dist_sq.sqrt();
+        (-diff / dist, radius - dist, clamped)
+    } else {
+        let dx = half.x - local_c.x.abs();
+        let dy = half.y - local_c.y.abs();
+        let dz = half.z - local_c.z.abs();
+        if dx <= dy && dx <= dz {
+            let s = if local_c.x >= 0.0 { 1.0 } else { -1.0 };
+            (
+                Vec3::new(-s, 0.0, 0.0),
+                radius + dx,
+                Vec3::new(s * half.x, local_c.y, local_c.z),
+            )
+        } else if dy <= dz {
+            let s = if local_c.y >= 0.0 { 1.0 } else { -1.0 };
+            (
+                Vec3::new(0.0, -s, 0.0),
+                radius + dy,
+                Vec3::new(local_c.x, s * half.y, local_c.z),
+            )
+        } else {
+            let s = if local_c.z >= 0.0 { 1.0 } else { -1.0 };
+            (
+                Vec3::new(0.0, 0.0, -s),
+                radius + dz,
+                Vec3::new(local_c.x, local_c.y, s * half.z),
+            )
+        }
+    };
+
+    let normal = iso_b.rotate_vec(local_normal).normalize_or_zero();
+    let world_b = iso_b.transform_point(local_b);
+    let world_a = iso_a.translation + normal * radius;
+    Some(ContactManifold {
+        normal,
+        points: vec![make_contact(world_a, world_b, iso_a, iso_b, penetration, 2)],
+    })
+}
+
+fn sphere_vs_capsule(
+    iso_a: Isometry,
+    ra: f32,
+    iso_b: Isometry,
+    half_height: f32,
+    rb: f32,
+) -> Option<ContactManifold> {
+    let local_a = iso_b.inverse_transform_point(iso_a.translation);
+    let cy = local_a.y.clamp(-half_height, half_height);
+    let closest = iso_b.transform_point(Vec3::new(0.0, cy, 0.0));
+    sphere_vs_sphere(iso_a.translation, ra, closest, rb, iso_a, iso_b)
+}
+
+fn capsule_vs_capsule(
+    iso_a: Isometry,
+    ha: f32,
+    ra: f32,
+    iso_b: Isometry,
+    hb: f32,
+    rb: f32,
+) -> Option<ContactManifold> {
+    let a0 = iso_a.transform_point(Vec3::new(0.0, -ha, 0.0));
+    let a1 = iso_a.transform_point(Vec3::new(0.0, ha, 0.0));
+    let b0 = iso_b.transform_point(Vec3::new(0.0, -hb, 0.0));
+    let b1 = iso_b.transform_point(Vec3::new(0.0, hb, 0.0));
+    let (pa, pb) = closest_points_segments(a0, a1, b0, b1);
+    sphere_vs_sphere(pa, ra, pb, rb, iso_a, iso_b)
+}
+
+fn capsule_vs_box(
+    iso_a: Isometry,
+    half_height: f32,
+    radius: f32,
+    iso_b: Isometry,
+    half: Vec3,
+) -> Option<ContactManifold> {
+    let w0 = iso_a.transform_point(Vec3::new(0.0, -half_height, 0.0));
+    let w1 = iso_a.transform_point(Vec3::new(0.0, half_height, 0.0));
+    let p0 = iso_b.inverse_transform_point(w0);
+    let p1 = iso_b.inverse_transform_point(w1);
+
+    let dist_sq_at = |t: f32| -> f32 {
+        let p = p0 + (p1 - p0) * t;
+        let c = p.clamp(-half, half);
+        (p - c).length_squared()
+    };
+
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let phi = 0.618_033_98f32;
+    for _ in 0..24 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        if dist_sq_at(m1) <= dist_sq_at(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let mut best_t = 0.5 * (lo + hi);
+    let mut best_d2 = dist_sq_at(best_t);
+    for t in [0.0f32, 1.0f32] {
+        let d2 = dist_sq_at(t);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+        }
+    }
+
+    let closest_world = w0 + (w1 - w0) * best_t;
+    let mut m = sphere_vs_box(
+        Isometry {
+            translation: closest_world,
+            rotation: iso_a.rotation,
+        },
+        radius,
+        iso_b,
+        half,
+    )?;
+    for pt in &mut m.points {
+        pt.local_a = iso_a.inverse_transform_point(pt.world_a);
+    }
+    Some(m)
+}
+
+/// Closest points between two 3D line segments `[p1, q1]` and `[p2, q2]`.
+fn closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+
+    let (s, t) = if a <= 1e-10 && e <= 1e-10 {
+        (0.0, 0.0)
+    } else if a <= 1e-10 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-10 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom != 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// 15-axis 3D SAT + Sutherland-Hodgman face clipping for stable Box vs Box stacking.
+fn box_vs_box(iso_a: Isometry, ha: Vec3, iso_b: Isometry, hb: Vec3) -> Option<ContactManifold> {
+    let ma = Mat3::from_quat(iso_a.rotation);
+    let mb = Mat3::from_quat(iso_b.rotation);
+    let axes_a = [ma.x_axis, ma.y_axis, ma.z_axis];
+    let axes_b = [mb.x_axis, mb.y_axis, mb.z_axis];
+    let d = iso_b.translation - iso_a.translation;
+
+    let mut min_pen = f32::MAX;
+    let mut best_axis_id = 0usize;
+    let mut best_normal = Vec3::Y;
+
+    let project_box = |axes: &[Vec3; 3], h: Vec3, axis: Vec3| -> f32 {
+        h.x * axes[0].dot(axis).abs()
+            + h.y * axes[1].dot(axis).abs()
+            + h.z * axes[2].dot(axis).abs()
+    };
+
+    // 3 face axes of A
+    for i in 0..3 {
+        let axis = axes_a[i];
+        let pa = ha[i];
+        let pb = project_box(&axes_b, hb, axis);
+        let dist = d.dot(axis);
+        let pen = pa + pb - dist.abs();
+        if pen < 0.0 {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis_id = i;
+            best_normal = if dist >= 0.0 { axis } else { -axis };
+        }
+    }
+
+    // 3 face axes of B
+    for j in 0..3 {
+        let axis = axes_b[j];
+        let pa = project_box(&axes_a, ha, axis);
+        let pb = hb[j];
+        let dist = d.dot(axis);
+        let pen = pa + pb - dist.abs();
+        if pen < 0.0 {
+            return None;
+        }
+        if pen * 1.001 + 1e-5 < min_pen {
+            min_pen = pen;
+            best_axis_id = 3 + j;
+            best_normal = if dist >= 0.0 { axis } else { -axis };
+        }
+    }
+
+    // 9 edge-edge cross-product axes
+    let mut best_edge_i = 0usize;
+    let mut best_edge_j = 0usize;
+    for i in 0..3 {
+        for j in 0..3 {
+            let raw = axes_a[i].cross(axes_b[j]);
+            let len_sq = raw.length_squared();
+            if len_sq < 1e-6 {
+                continue;
+            }
+            let axis = raw / len_sq.sqrt();
+            let pa = project_box(&axes_a, ha, axis);
+            let pb = project_box(&axes_b, hb, axis);
+            let dist = d.dot(axis);
+            let pen = pa + pb - dist.abs();
+            if pen < 0.0 {
+                return None;
+            }
+            // Prefer face contacts over edge-edge when nearly equal for stable resting stacks.
+            if pen * 1.05 + 1e-3 < min_pen {
+                min_pen = pen;
+                best_axis_id = 6 + i * 3 + j;
+                best_edge_i = i;
+                best_edge_j = j;
+                best_normal = if dist >= 0.0 { axis } else { -axis };
+            }
+        }
+    }
+
+    // Edge-edge contact
+    if best_axis_id >= 6 {
+        let support_edge = |iso: Isometry,
+        axes: &[Vec3; 3],
+        h: Vec3,
+        edge_idx: usize,
+        dir: Vec3|
+         -> (Vec3, Vec3) {
+            let mut c = iso.translation;
+            for k in 0..3 {
+                if k != edge_idx {
+                    let s = if axes[k].dot(dir) >= 0.0 { 1.0 } else { -1.0 };
+                    c += axes[k] * (s * h[k]);
+                }
+            }
+            let e = axes[edge_idx] * h[edge_idx];
+            (c - e, c + e)
+        };
+
+        let (a0, a1) = support_edge(iso_a, &axes_a, ha, best_edge_i, best_normal);
+        let (b0, b1) = support_edge(iso_b, &axes_b, hb, best_edge_j, -best_normal);
+        let (pa, pb) = closest_points_segments(a0, a1, b0, b1);
+        return Some(ContactManifold {
+            normal: best_normal,
+            points: vec![make_contact(
+                pa,
+                pb,
+                iso_a,
+                iso_b,
+                min_pen,
+                100 + best_axis_id as u32,
+            )],
+        });
+    }
+
+    // Face-face / face-vertex contact: clip incident face polygon against 4 reference side planes.
+    let a_is_ref = best_axis_id < 3;
+    let (ref_iso, ref_axes, ref_h, ref_idx, inc_iso, inc_axes, inc_h, ref_normal) = if a_is_ref {
+        (
+            iso_a,
+            axes_a,
+            ha,
+            best_axis_id,
+            iso_b,
+            axes_b,
+            hb,
+            best_normal,
+        )
+    } else {
+        (
+            iso_b,
+            axes_b,
+            hb,
+            best_axis_id - 3,
+            iso_a,
+            axes_a,
+            ha,
+            -best_normal,
+        )
+    };
+
+    let ref_sign = if ref_axes[ref_idx].dot(ref_normal) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let ref_face_center = ref_iso.translation + ref_axes[ref_idx] * (ref_sign * ref_h[ref_idx]);
+    let u_idx = (ref_idx + 1) % 3;
+    let v_idx = (ref_idx + 2) % 3;
+    let ref_u = ref_axes[u_idx];
+    let ref_v = ref_axes[v_idx];
+    let ref_hu = ref_h[u_idx];
+    let ref_hv = ref_h[v_idx];
+
+    // Pick incident face most anti-parallel to ref_normal.
+    let mut best_inc_axis = 0usize;
+    let mut best_inc_sign = 1.0f32;
+    let mut min_dot = f32::MAX;
+    for k in 0..3 {
+        let dot = inc_axes[k].dot(ref_normal);
+        if dot < min_dot {
+            min_dot = dot;
+            best_inc_axis = k;
+            best_inc_sign = 1.0;
+        }
+        if -dot < min_dot {
+            min_dot = -dot;
+            best_inc_axis = k;
+            best_inc_sign = -1.0;
+        }
+    }
+
+    let inc_center =
+        inc_iso.translation + inc_axes[best_inc_axis] * (best_inc_sign * inc_h[best_inc_axis]);
+    let iu = (best_inc_axis + 1) % 3;
+    let iv = (best_inc_axis + 2) % 3;
+    let eu = inc_axes[iu] * inc_h[iu];
+    let ev = inc_axes[iv] * inc_h[iv];
+
+    let mut poly = vec![
+        inc_center - eu - ev,
+        inc_center + eu - ev,
+        inc_center + eu + ev,
+        inc_center - eu + ev,
+    ];
+
+    // Clip incident quad against the 4 side planes of the reference face.
+    let side_planes = [
+        (ref_u, ref_face_center.dot(ref_u) + ref_hu),
+        (-ref_u, -ref_face_center.dot(ref_u) + ref_hu),
+        (ref_v, ref_face_center.dot(ref_v) + ref_hv),
+        (-ref_v, -ref_face_center.dot(ref_v) + ref_hv),
+    ];
+    for (plane_n, plane_off) in side_planes {
+        poly = clip_polygon_plane(&poly, plane_n, plane_off);
+        if poly.is_empty() {
+            return None;
+        }
+    }
+
+    let ref_plane_d = ref_face_center.dot(ref_normal);
+    let mut contacts = Vec::with_capacity(poly.len());
+    for (k, &pt) in poly.iter().enumerate() {
+        let sep = pt.dot(ref_normal) - ref_plane_d;
+        if sep <= 1e-4 {
+            let pen = (-sep).max(0.0);
+            let proj = pt - ref_normal * sep;
+            let (wa, wb) = if a_is_ref { (proj, pt) } else { (pt, proj) };
+            let fid = ((best_axis_id as u32) << 8) | ((best_inc_axis as u32) << 4) | (k as u32);
+            contacts.push(make_contact(wa, wb, iso_a, iso_b, pen, fid));
+        }
+    }
+
+    if contacts.is_empty() {
+        return None;
+    }
+
+    let reduced = reduce_manifold_points(contacts, best_normal);
+    Some(ContactManifold {
+        normal: best_normal,
+        points: reduced,
+    })
+}
+
+/// Clips a 3D convex polygon against half-space `p.dot(normal) <= offset`.
+fn clip_polygon_plane(poly: &[Vec3], normal: Vec3, offset: f32) -> Vec<Vec3> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let mut prev = poly[poly.len() - 1];
+    let mut prev_d = prev.dot(normal) - offset;
+
+    for &curr in poly {
+        let curr_d = curr.dot(normal) - offset;
+        let prev_in = prev_d <= 0.0;
+        let curr_in = curr_d <= 0.0;
+        if prev_in != curr_in {
+            let t = prev_d / (prev_d - curr_d);
+            out.push(prev + (curr - prev) * t);
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    out
+}
+
+/// Reduces a 3D manifold to at most 4 well-distributed contact points maximizing contact area.
+fn reduce_manifold_points(points: Vec<ContactPoint>, normal: Vec3) -> Vec<ContactPoint> {
+    if points.len() <= 4 {
+        return points;
+    }
+
+    // 1. Deepest point.
+    let mut idx0 = 0usize;
+    for i in 1..points.len() {
+        if points[i].penetration > points[idx0].penetration {
+            idx0 = i;
+        }
+    }
+    let p0 = points[idx0].world_a;
+
+    // 2. Furthest from p0.
+    let mut idx1 = idx0;
+    let mut max_d2 = -1.0f32;
+    for (i, p) in points.iter().enumerate() {
+        let d2 = (p.world_a - p0).length_squared();
+        if d2 > max_d2 {
+            max_d2 = d2;
+            idx1 = i;
+        }
+    }
+    let p1 = points[idx1].world_a;
+
+    // 3. Largest triangle area with (p0, p1).
+    let mut idx2 = idx1;
+    let mut max_area = -1.0f32;
+    for (i, p) in points.iter().enumerate() {
+        let a = (p.world_a - p0).cross(p1 - p0).dot(normal).abs();
+        if a > max_area {
+            max_area = a;
+            idx2 = i;
+        }
+    }
+    let p2 = points[idx2].world_a;
+
+    // 4. Furthest on opposite side / maximizing quad area.
+    let mut idx3 = idx2;
+    let mut max_quad = -1.0f32;
+    for (i, p) in points.iter().enumerate() {
+        if i == idx0 || i == idx1 || i == idx2 {
+            continue;
+        }
+        let a1 = (p.world_a - p0).cross(p1 - p0).length();
+        let a2 = (p.world_a - p1).cross(p2 - p1).length();
+        let a3 = (p.world_a - p2).cross(p0 - p2).length();
+        let score = a1.min(a2).min(a3);
+        if score > max_quad {
+            max_quad = score;
+            idx3 = i;
+        }
+    }
+
+    let mut chosen = Vec::with_capacity(4);
+    for idx in [idx0, idx1, idx2, idx3] {
+        if !chosen.contains(&idx) {
+            chosen.push(idx);
+        }
+    }
+    chosen.into_iter().map(|i| points[i].clone()).collect()
+}
+
+/// Collision between a convex shape A and a triangle mesh B.
+fn convex_vs_trimesh(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    vertices: &[Vec3],
+    indices: &[[u32; 3]],
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    // Transform A's AABB into B's local space to cull non-overlapping triangles quickly.
+    let aabb_a_world = shape_a.aabb(iso_a);
+    let rel_iso = iso_b.inverse().mul(iso_a);
+    let aabb_a_local = shape_a.aabb(rel_iso);
+
+    let mut all_points = Vec::new();
+    let mut best_normal = Vec3::Y;
+    let mut deepest = 0.0f32;
+
+    for (tri_idx, &[i0, i1, i2]) in indices.iter().enumerate() {
+        let v0 = vertices[i0 as usize];
+        let v1 = vertices[i1 as usize];
+        let v2 = vertices[i2 as usize];
+        let tri_aabb = Aabb::from_min_max(v0.min(v1).min(v2), v0.max(v1).max(v2));
+        if !aabb_a_local.intersects(tri_aabb) {
+            continue;
+        }
+
+        let w0 = iso_b.transform_point(v0);
+        let w1 = iso_b.transform_point(v1);
+        let w2 = iso_b.transform_point(v2);
+        let tri_world_aabb = Aabb::from_min_max(w0.min(w1).min(w2), w0.max(w1).max(w2));
+        if !aabb_a_world.intersects(tri_world_aabb) {
+            continue;
+        }
+
+        let hit = match shape_a {
+            Shape::Sphere { radius } => {
+                sphere_vs_triangle(iso_a, *radius, w0, w1, w2, iso_b, tri_idx as u32)
+            }
+            _ => convex_vs_triangle_gjk(shape_a, iso_a, w0, w1, w2, iso_b, tri_idx as u32),
+        };
+
+        if let Some((normal, cp)) = hit {
+            if cp.penetration > deepest {
+                deepest = cp.penetration;
+                best_normal = normal;
+            }
+            all_points.push(cp);
+        }
+    }
+
+    if all_points.is_empty() {
+        return None;
+    }
+    let reduced = reduce_manifold_points(all_points, best_normal);
+    Some(ContactManifold {
+        normal: best_normal,
+        points: reduced,
+    })
+}
+
+fn sphere_vs_triangle(
+    iso_a: Isometry,
+    radius: f32,
+    w0: Vec3,
+    w1: Vec3,
+    w2: Vec3,
+    iso_b: Isometry,
+    tri_id: u32,
+) -> Option<(Vec3, ContactPoint)> {
+    let closest = closest_point_on_triangle(iso_a.translation, w0, w1, w2);
+    let diff = closest - iso_a.translation;
+    let dist_sq = diff.length_squared();
+    if dist_sq > radius * radius {
+        return None;
+    }
+    let dist = dist_sq.sqrt();
+    let normal = if dist > 1e-6 {
+        diff / dist
+    } else {
+        let tri_n = (w1 - w0).cross(w2 - w0).normalize_or_zero();
+        if tri_n.length_squared() > 0.0 {
+            -tri_n
+        } else {
+            Vec3::NEG_Y
+        }
+    };
+    let pen = radius - dist;
+    let world_a = iso_a.translation + normal * radius;
+    Some((
+        normal,
+        make_contact(world_a, closest, iso_a, iso_b, pen, 500 + tri_id),
+    ))
+}
+
+fn convex_vs_triangle_gjk(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    w0: Vec3,
+    w1: Vec3,
+    w2: Vec3,
+    iso_b: Isometry,
+    tri_id: u32,
+) -> Option<(Vec3, ContactPoint)> {
+    let tri_center = (w0 + w1 + w2) / 3.0;
+    let tri_shape = Shape::ConvexHull {
+        vertices: vec![w0 - tri_center, w1 - tri_center, w2 - tri_center],
+    };
+    let tri_iso = Isometry::from_translation(tri_center);
+    let m = gjk_epa_manifold_3d(shape_a, iso_a, &tri_shape, tri_iso)?;
+    let cp = m.points.into_iter().next()?;
+    Some((
+        m.normal,
+        make_contact(
+            cp.world_a,
+            cp.world_b,
+            iso_a,
+            iso_b,
+            cp.penetration,
+            600 + tri_id,
+        ),
+    ))
+}
+
+/// 3D Minkowski support point storing witness points on A and B.
+#[derive(Copy, Clone, Debug)]
+struct SupportPoint3 {
+    p: Vec3,
+    a: Vec3,
+    b: Vec3,
+}
+
+fn minkowski_support_3d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    dir: Vec3,
+) -> SupportPoint3 {
+    let d = if dir.length_squared() > 1e-12 {
+        dir
+    } else {
+        Vec3::X
+    };
+    let a = shape_a.support_world(iso_a, d);
+    let b = shape_b.support_world(iso_b, -d);
+    SupportPoint3 { p: a - b, a, b }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct EpaFace {
+    indices: [usize; 3],
+    normal: Vec3,
+    dist: f32,
+}
+
+/// General 3D convex collision using GJK + EPA.
+fn gjk_epa_manifold_3d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+) -> Option<ContactManifold> {
+    let mut dir = iso_b.translation - iso_a.translation;
+    if dir.length_squared() < 1e-10 {
+        dir = Vec3::X;
+    }
+
+    let mut simplex: Vec<SupportPoint3> = Vec::with_capacity(4);
+    let first = minkowski_support_3d(shape_a, iso_a, shape_b, iso_b, dir);
+    simplex.push(first);
+    dir = -first.p;
+
+    let mut hit = false;
+    for _ in 0..48 {
+        if dir.length_squared() < 1e-12 {
+            hit = true;
+            break;
+        }
+        let next = minkowski_support_3d(shape_a, iso_a, shape_b, iso_b, dir);
+        if next.p.dot(dir) < 0.0 {
+            return None;
+        }
+        simplex.push(next);
+        if evolve_simplex_3d(&mut simplex, &mut dir) {
+            hit = true;
+            break;
+        }
+    }
+
+    if !hit {
+        return None;
+    }
+
+    // Complete degenerate simplex (< 4 vertices) into a tetrahedron for EPA.
+    if simplex.len() < 4 {
+        let extra = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::NEG_X,
+            Vec3::NEG_Y,
+            Vec3::NEG_Z,
+        ];
+        for &ed in &extra {
+            if simplex.len() >= 4 {
+                break;
+            }
+            let sp = minkowski_support_3d(shape_a, iso_a, shape_b, iso_b, ed);
+            if simplex.iter().all(|s| (s.p - sp.p).length_squared() > 1e-8) {
+                simplex.push(sp);
+            }
+        }
+        if simplex.len() < 4 {
+            return None;
+        }
+    }
+
+    run_epa_3d(shape_a, iso_a, shape_b, iso_b, simplex)
+}
+
+fn evolve_simplex_3d(simplex: &mut Vec<SupportPoint3>, dir: &mut Vec3) -> bool {
+    match simplex.len() {
+        2 => {
+            let b = simplex[0].p;
+            let a = simplex[1].p;
+            let ab = b - a;
+            let ao = -a;
+            if ab.dot(ao) > 0.0 {
+                let n = ab.cross(ao).cross(ab);
+                *dir = if n.length_squared() > 1e-12 {
+                    n
+                } else {
+                    ab.any_orthogonal_vector()
+                };
+            } else {
+                simplex.remove(0);
+                *dir = ao;
+            }
+            false
+        }
+        3 => {
+            let c = simplex[0].p;
+            let b = simplex[1].p;
+            let a = simplex[2].p;
+            let ab = b - a;
+            let ac = c - a;
+            let ao = -a;
+            let abc = ab.cross(ac);
+
+            if abc.cross(ac).dot(ao) > 0.0 {
+                if ac.dot(ao) > 0.0 {
+                    simplex.remove(1);
+                    *dir = ac.cross(ao).cross(ac);
+                } else {
+                    simplex.remove(0);
+                    return evolve_simplex_3d(simplex, dir);
+                }
+            } else if ab.cross(abc).dot(ao) > 0.0 {
+                simplex.remove(0);
+                return evolve_simplex_3d(simplex, dir);
+            } else if abc.dot(ao) > 0.0 {
+                *dir = abc;
+            } else {
+                simplex.swap(0, 1);
+                *dir = -abc;
+            }
+            false
+        }
+        4 => {
+            let d = simplex[0].p;
+            let c = simplex[1].p;
+            let b = simplex[2].p;
+            let a = simplex[3].p;
+            let ab = b - a;
+            let ac = c - a;
+            let ad = d - a;
+            let ao = -a;
+
+            let abc = ab.cross(ac);
+            let acd = ac.cross(ad);
+            let adb = ad.cross(ab);
+
+            if abc.dot(ao) > 0.0 {
+                simplex.remove(0);
+                return evolve_simplex_3d(simplex, dir);
+            }
+            if acd.dot(ao) > 0.0 {
+                simplex.remove(2);
+                return evolve_simplex_3d(simplex, dir);
+            }
+            if adb.dot(ao) > 0.0 {
+                simplex.remove(1);
+                simplex.swap(0, 1);
+                return evolve_simplex_3d(simplex, dir);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn make_epa_face_outward(
+    verts: &[SupportPoint3],
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    interior: Vec3,
+) -> Option<EpaFace> {
+    let a = verts[i0].p;
+    let b = verts[i1].p;
+    let c = verts[i2].p;
+    let mut n = (b - a).cross(c - a);
+    let len = n.length();
+    if len < 1e-8 {
+        return None;
+    }
+    n /= len;
+    let mut indices = [i0, i1, i2];
+    if n.dot(a - interior) < 0.0 {
+        n = -n;
+        indices.swap(1, 2);
+    }
+    let d = n.dot(a);
+    Some(EpaFace {
+        indices,
+        normal: n,
+        dist: d,
+    })
+}
+
+fn run_epa_3d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    mut verts: Vec<SupportPoint3>,
+) -> Option<ContactManifold> {
+    let interior = (verts[0].p + verts[1].p + verts[2].p + verts[3].p) * 0.25;
+    let initial_tris = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+    let mut faces: Vec<EpaFace> = Vec::with_capacity(64);
+    for [i0, i1, i2] in initial_tris {
+        if let Some(f) = make_epa_face_outward(&verts, i0, i1, i2, interior) {
+            faces.push(f);
+        }
+    }
+    if faces.is_empty() {
+        return None;
+    }
+
+    for _ in 0..48 {
+        let mut best_face_idx = 0usize;
+        let mut min_dist = faces[0].dist;
+        for (i, f) in faces.iter().enumerate().skip(1) {
+            if f.dist < min_dist {
+                min_dist = f.dist;
+                best_face_idx = i;
+            }
+        }
+
+        let best = faces[best_face_idx];
+        let sup = minkowski_support_3d(shape_a, iso_a, shape_b, iso_b, best.normal);
+        let sup_dist = sup.p.dot(best.normal);
+        if sup_dist - best.dist < 1e-4 {
+            break;
+        }
+
+        // Remove faces visible from `sup` and collect boundary horizon edges.
+        let mut horizon: Vec<(usize, usize)> = Vec::new();
+        let mut kept: Vec<EpaFace> = Vec::with_capacity(faces.len());
+        for &f in &faces {
+            if f.normal.dot(sup.p - verts[f.indices[0]].p) > 1e-6 {
+                let edges = [
+                    (f.indices[0], f.indices[1]),
+                    (f.indices[1], f.indices[2]),
+                    (f.indices[2], f.indices[0]),
+                ];
+                for (u, v) in edges {
+                    if let Some(pos) = horizon.iter().position(|&(a, b)| a == v && b == u) {
+                        horizon.swap_remove(pos);
+                    } else {
+                        horizon.push((u, v));
+                    }
+                }
+            } else {
+                kept.push(f);
+            }
+        }
+
+        if horizon.is_empty() {
+            break;
+        }
+
+        let new_idx = verts.len();
+        verts.push(sup);
+        for (u, v) in horizon {
+            if let Some(nf) = make_epa_face_outward(&verts, u, v, new_idx, interior) {
+                kept.push(nf);
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        faces = kept;
+    }
+
+    // Re-locate closest face after expansion loop.
+    let mut best_face_idx = 0usize;
+    let mut min_dist = faces[0].dist;
+    for (i, f) in faces.iter().enumerate().skip(1) {
+        if f.dist < min_dist {
+            min_dist = f.dist;
+            best_face_idx = i;
+        }
+    }
+    let best = faces[best_face_idx];
+    let v0 = verts[best.indices[0]];
+    let v1 = verts[best.indices[1]];
+    let v2 = verts[best.indices[2]];
+
+    // Project origin onto closest face and compute barycentric coordinates.
+    let proj = best.normal * best.dist;
+    let (u, v, w) = barycentric_3d(proj, v0.p, v1.p, v2.p);
+    let world_a = v0.a * u + v1.a * v + v2.a * w;
+    let world_b = v0.b * u + v1.b * v + v2.b * w;
+
+    Some(ContactManifold {
+        normal: best.normal,
+        points: vec![make_contact(
+            world_a,
+            world_b,
+            iso_a,
+            iso_b,
+            best.dist.max(0.0),
+            30,
+        )],
+    })
+}
+
+fn barycentric_3d(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f32, f32, f32) {
+    let v0 = b - a;
+    let v1 = c - a;
+    let v2 = p - a;
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-10 {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    }
+    let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
+    let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
+    let u = (1.0 - v - w).clamp(0.0, 1.0);
+    let sum = u + v + w;
+    if sum > 1e-6 {
+        (u / sum, v / sum, w / sum)
+    } else {
+        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+}
+
+/// Computes earliest time of impact `t in [0, max_toi]` when sweeping `shape_a` starting at
+/// `iso_a` with linear velocity `vel_a` against stationary `shape_b` at `iso_b`.
+pub(crate) fn shape_cast_3d(
+    shape_a: &Shape,
+    iso_a: Isometry,
+    vel_a: Vec3,
+    shape_b: &Shape,
+    iso_b: Isometry,
+    max_toi: f32,
+) -> Option<ToiResult> {
+    if max_toi < 0.0 {
+        return None;
+    }
+
+    if let Some(m) = collide_shapes(shape_a, iso_a, shape_b, iso_b) {
+        let pt = m.points.first().map_or(iso_a.translation, |p| p.world_b);
+        return Some(ToiResult {
+            toi: 0.0,
+            point: pt,
+            normal: -m.normal,
+        });
+    }
+
+    let speed = vel_a.length();
+    if speed < 1e-8 || max_toi <= 0.0 {
+        return None;
+    }
+
+    // Bracket the exact time window [t_enter, t_exit] during which A's AABB overlaps B's AABB.
+    let aabb_a = shape_a.aabb(iso_a);
+    let aabb_b = shape_b.aabb(iso_b);
+    let (t_enter, t_exit) = aabb_sweep_interval_3d(aabb_a, vel_a, aabb_b, max_toi)?;
+
+    let window = t_exit - t_enter;
+    let window_dist = speed * window;
+    let min_dim = shape_a
+        .bounding_radius()
+        .min(shape_b.bounding_radius())
+        .max(0.05);
+    let steps = ((window_dist / (min_dim * 0.5)).ceil() as usize).clamp(4, 128);
+    let dt = window / steps as f32;
+
+    let mut prev_t = t_enter;
+    let mut hit_t = None;
+    if shapes_overlap(
+        shape_a,
+        Isometry {
+            translation: iso_a.translation + vel_a * t_enter,
+            rotation: iso_a.rotation,
+        },
+        shape_b,
+        iso_b,
+    ) {
+        hit_t = Some(t_enter);
+    } else {
+        for i in 1..=steps {
+            let t = t_enter + (i as f32) * dt;
+            let test_iso = Isometry {
+                translation: iso_a.translation + vel_a * t,
+                rotation: iso_a.rotation,
+            };
+            if shapes_overlap(shape_a, test_iso, shape_b, iso_b) {
+                hit_t = Some(t);
+                break;
+            }
+            prev_t = t;
+        }
+    }
+
+    let mut hi = hit_t?;
+    let mut lo = prev_t;
+    let mut best_manifold = collide_shapes(
+        shape_a,
+        Isometry {
+            translation: iso_a.translation + vel_a * hi,
+            rotation: iso_a.rotation,
+        },
+        shape_b,
+        iso_b,
+    )?;
+
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        let test_iso = Isometry {
+            translation: iso_a.translation + vel_a * mid,
+            rotation: iso_a.rotation,
+        };
+        if let Some(m) = collide_shapes(shape_a, test_iso, shape_b, iso_b) {
+            hi = mid;
+            best_manifold = m;
+        } else {
+            lo = mid;
+        }
+    }
+
+    let pt = best_manifold
+        .points
+        .first()
+        .map_or(iso_a.translation + vel_a * lo, |p| p.world_b);
+
+    Some(ToiResult {
+        toi: lo,
+        point: pt,
+        normal: -best_manifold.normal,
+    })
+}
+
+fn aabb_sweep_interval_3d(a: Aabb, vel: Vec3, b: Aabb, max_toi: f32) -> Option<(f32, f32)> {
+    let lo_bound = b.min - a.max;
+    let hi_bound = b.max - a.min;
+    let mut tmin = 0.0f32;
+    let mut tmax = max_toi;
+    for (v, lo, hi) in [
+        (vel.x, lo_bound.x, hi_bound.x),
+        (vel.y, lo_bound.y, hi_bound.y),
+        (vel.z, lo_bound.z, hi_bound.z),
+    ] {
+        if v.abs() < 1e-12 {
+            if 0.0 < lo || 0.0 > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / v;
+            let mut t1 = lo * inv;
+            let mut t2 = hi * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
+}

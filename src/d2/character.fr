@@ -1,0 +1,318 @@
+//! 2D kinematic character controller with collide-and-slide, slope limits, step-up, and ground
+//! snapping.
+
+use math::Vec2;
+
+use crate::{
+    BodyHandle, ColliderHandle, QueryFilter,
+    d2::{shape::Shape, transform::Isometry, world::World},
+};
+
+/// A single collision encountered while resolving character movement.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CharacterCollision {
+    /// Collider struck during the sweep.
+    pub collider: ColliderHandle,
+    /// Parent body of the struck collider.
+    pub body: BodyHandle,
+    /// World-space contact point.
+    pub point: Vec2,
+    /// Outward unit surface normal.
+    pub normal: Vec2,
+}
+
+/// Output of [`CharacterController::move_shape`].
+#[derive(Clone, Debug)]
+pub struct CharacterMovement {
+    /// Effective world-space translation to apply to the character.
+    pub translation: Vec2,
+    /// `true` if the character ended on walkable ground (within `max_slope_climb_angle`).
+    pub grounded: bool,
+    /// `true` if the character is touching a slope steeper than `min_slope_slide_angle`.
+    pub sliding_down_slope: bool,
+    /// `true` if upward movement was blocked by a ceiling.
+    pub hit_ceiling: bool,
+    /// Surface normal of the supporting ground, if grounded.
+    pub ground_normal: Option<Vec2>,
+    /// All collisions encountered along the move.
+    pub collisions: Vec<CharacterCollision>,
+}
+
+/// Kinematic 2D character controller supporting sloped terrain, stairs/steps, and wall sliding.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CharacterController {
+    /// Unit up direction (defaults to `+Y`).
+    pub up: Vec2,
+    /// Small skin gap kept between the character shape and obstacles to avoid stuck casts.
+    pub skin_width: f32,
+    /// Maximum slope angle (radians from horizontal) that the character can walk up.
+    pub max_slope_climb_angle: f32,
+    /// Minimum slope angle (radians from horizontal) above which the character slides down.
+    pub min_slope_slide_angle: f32,
+    /// Maximum step height the character can automatically climb onto (`0.0` disables step-up).
+    pub step_height: f32,
+    /// Maximum downward distance to snap to the floor when walking off gentle slopes (`0.0`
+    /// disables snapping).
+    pub snap_to_ground: f32,
+    /// Maximum number of collide-and-slide iterations per call.
+    pub max_slides: usize,
+}
+
+impl Default for CharacterController {
+    fn default() -> CharacterController {
+        CharacterController {
+            up: Vec2::Y,
+            skin_width: 0.01,
+            max_slope_climb_angle: 45.0f32.to_radians(),
+            min_slope_slide_angle: 50.0f32.to_radians(),
+            step_height: 0.25,
+            snap_to_ground: 0.15,
+            max_slides: 4,
+        }
+    }
+}
+
+impl CharacterController {
+    /// Creates a character controller with sensible platformer defaults.
+    pub fn new() -> CharacterController {
+        CharacterController::default()
+    }
+
+    /// Builder: sets the unit `up` vector.
+    #[inline]
+    pub fn with_up(mut self, up: Vec2) -> CharacterController {
+        self.up = up.try_normalize().unwrap_or(Vec2::Y);
+        self
+    }
+
+    /// Builder: sets the skin width gap.
+    #[inline]
+    pub fn with_skin_width(mut self, skin_width: f32) -> CharacterController {
+        self.skin_width = skin_width.max(1e-4);
+        self
+    }
+
+    /// Builder: sets the maximum climbable slope angle in radians.
+    #[inline]
+    pub fn with_max_slope_climb_angle(mut self, radians: f32) -> CharacterController {
+        self.max_slope_climb_angle = radians.clamp(0.0, std::f32::consts::FRAC_PI_2);
+        self
+    }
+
+    /// Builder: sets the minimum slope slide angle in radians.
+    #[inline]
+    pub fn with_min_slope_slide_angle(mut self, radians: f32) -> CharacterController {
+        self.min_slope_slide_angle = radians.clamp(0.0, std::f32::consts::FRAC_PI_2);
+        self
+    }
+
+    /// Builder: sets the maximum automatic step-up height.
+    #[inline]
+    pub fn with_step_height(mut self, height: f32) -> CharacterController {
+        self.step_height = height.max(0.0);
+        self
+    }
+
+    /// Builder: sets the ground snap distance.
+    #[inline]
+    pub fn with_snap_to_ground(mut self, distance: f32) -> CharacterController {
+        self.snap_to_ground = distance.max(0.0);
+        self
+    }
+
+    /// Resolves `desired_translation` for a character with `shape` starting at `start_iso`
+    /// against `world` using `filter`.
+    ///
+    /// Does not mutate `world`; apply `result.translation` to your kinematic body or transform.
+    pub fn move_shape(
+        &self,
+        world: &World,
+        shape: &Shape,
+        start_iso: Isometry,
+        desired_translation: Vec2,
+        filter: QueryFilter,
+    ) -> CharacterMovement {
+        let up = self.up.try_normalize().unwrap_or(Vec2::Y);
+        let min_ground_dot = self.max_slope_climb_angle.cos();
+        let min_slide_dot = self.min_slope_slide_angle.cos();
+
+        let mut cur_iso = start_iso;
+        let mut remaining = desired_translation;
+        let mut grounded = false;
+        let mut sliding_down_slope = false;
+        let mut hit_ceiling = false;
+        let mut ground_normal: Option<Vec2> = None;
+        let mut collisions = Vec::new();
+
+        // Determine whether the character starts on the ground (used for step-up and ground snap).
+        let was_grounded = self
+            .probe_ground(world, shape, start_iso, up, self.skin_width * 3.0, filter)
+            .map_or(false, |n| n.dot(up) >= min_ground_dot);
+
+        for _ in 0..self.max_slides.max(1) {
+            let rem_len = remaining.length();
+            if rem_len < 1e-5 {
+                break;
+            }
+            let dir = remaining / rem_len;
+
+            let Some(hit) = world.shape_cast(shape, cur_iso, dir, rem_len, filter) else {
+                cur_iso.translation += remaining;
+                break;
+            };
+
+            let move_dist = (hit.toi - self.skin_width).max(0.0);
+            cur_iso.translation += dir * move_dist;
+
+            let normal = hit.normal.normalize_or_zero();
+            let up_dot = normal.dot(up);
+
+            collisions.push(CharacterCollision {
+                collider: hit.collider,
+                body: hit.body,
+                point: hit.point,
+                normal,
+            });
+
+            let leftover = remaining - dir * move_dist;
+
+            // Attempt automatic step-up when hitting a steep obstacle while moving horizontally.
+            let horizontal_leftover = leftover - up * leftover.dot(up);
+            if self.step_height > 0.0
+                && (was_grounded || grounded)
+                && up_dot < min_ground_dot
+                && up_dot > -0.2
+                && horizontal_leftover.length_squared() > 1e-6
+            {
+                if let Some(stepped_pos) = self.try_step_up(
+                    world,
+                    shape,
+                    cur_iso,
+                    horizontal_leftover,
+                    up,
+                    min_ground_dot,
+                    filter,
+                ) {
+                    cur_iso.translation = stepped_pos;
+                    grounded = true;
+                    ground_normal = Some(up);
+                    break;
+                }
+            }
+
+            if up_dot >= min_ground_dot {
+                grounded = true;
+                ground_normal = Some(normal);
+            } else if up_dot > 0.05 && up_dot < min_slide_dot {
+                sliding_down_slope = true;
+            } else if up_dot < -0.5 {
+                hit_ceiling = true;
+            }
+
+            // Project leftover translation onto the contact plane (collide-and-slide).
+            let into = leftover.dot(normal);
+            if into < 0.0 {
+                remaining = leftover - normal * into;
+            } else {
+                remaining = leftover;
+            }
+            // Push slightly out of the surface if deeply touching.
+            if hit.toi < self.skin_width * 0.5 {
+                cur_iso.translation += normal * (self.skin_width * 0.5);
+            }
+        }
+
+        // Ground snapping when walking down gentle slopes (only when not jumping upward).
+        let moving_up = desired_translation.dot(up) > 1e-4;
+        if !grounded && was_grounded && !moving_up && self.snap_to_ground > 0.0 {
+            if let Some(hit) = world.shape_cast(shape, cur_iso, -up, self.snap_to_ground, filter) {
+                let n = hit.normal.normalize_or_zero();
+                if n.dot(up) >= min_ground_dot {
+                    let drop = (hit.toi - self.skin_width).max(0.0);
+                    cur_iso.translation -= up * drop;
+                    grounded = true;
+                    ground_normal = Some(n);
+                }
+            }
+        }
+
+        // Final ground probe if we didn't hit a floor during the slide.
+        if !grounded && !moving_up {
+            if let Some(n) =
+                self.probe_ground(world, shape, cur_iso, up, self.skin_width * 2.5, filter)
+            {
+                if n.dot(up) >= min_ground_dot {
+                    grounded = true;
+                    ground_normal = Some(n);
+                }
+            }
+        }
+
+        CharacterMovement {
+            translation: cur_iso.translation - start_iso.translation,
+            grounded,
+            sliding_down_slope,
+            hit_ceiling,
+            ground_normal,
+            collisions,
+        }
+    }
+
+    fn probe_ground(
+        &self,
+        world: &World,
+        shape: &Shape,
+        iso: Isometry,
+        up: Vec2,
+        dist: f32,
+        filter: QueryFilter,
+    ) -> Option<Vec2> {
+        world
+            .shape_cast(shape, iso, -up, dist, filter)
+            .map(|h| h.normal.normalize_or_zero())
+    }
+
+    fn try_step_up(
+        &self,
+        world: &World,
+        shape: &Shape,
+        cur_iso: Isometry,
+        horiz: Vec2,
+        up: Vec2,
+        min_ground_dot: f32,
+        filter: QueryFilter,
+    ) -> Option<Vec2> {
+        // 1. Cast upward up to step_height.
+        let up_dist = world
+            .shape_cast(shape, cur_iso, up, self.step_height, filter)
+            .map_or(self.step_height, |hit| (hit.toi - self.skin_width).max(0.0));
+        if up_dist < 1e-3 {
+            return None;
+        }
+        let raised = Isometry::new(cur_iso.translation + up * up_dist, cur_iso.rotation);
+
+        // 2. Cast horizontally across the step.
+        let h_len = horiz.length();
+        let h_dir = horiz / h_len;
+        let fwd_dist = world
+            .shape_cast(shape, raised, h_dir, h_len, filter)
+            .map_or(h_len, |hit| (hit.toi - self.skin_width).max(0.0));
+        if fwd_dist < 1e-3 {
+            return None;
+        }
+        let across = Isometry::new(raised.translation + h_dir * fwd_dist, cur_iso.rotation);
+
+        // 3. Cast downward to land on the step surface (allow grazing the rounded step corner).
+        let down_hit = world.shape_cast(shape, across, -up, up_dist + self.skin_width, filter)?;
+        if down_hit.normal.dot(up) < (min_ground_dot * 0.5).min(0.4) {
+            return None;
+        }
+        let drop = (down_hit.toi - self.skin_width).max(0.0);
+        // Only accept step-up if it actually elevates above our current floor level.
+        let landed = across.translation - up * drop;
+        if (landed - cur_iso.translation).dot(up) <= self.skin_width {
+            return None;
+        }
+        Some(landed)
+    }
+}

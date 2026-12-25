@@ -1,0 +1,357 @@
+//! Optional `serde` `Serialize` and `Deserialize` implementations for core `physics` types.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use slotmap::Key;
+
+use crate::{
+    BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
+    CombineRule, JointHandle, JointMotor, Material, QueryFilter, SolverConfig,
+};
+
+impl Serialize for BodyHandle {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BodyHandle {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<BodyHandle, D::Error> {
+        Ok(BodyHandle(Key::deserialize(d)?))
+    }
+}
+
+impl Serialize for ColliderHandle {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ColliderHandle {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ColliderHandle, D::Error> {
+        Ok(ColliderHandle(Key::deserialize(d)?))
+    }
+}
+
+impl Serialize for JointHandle {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for JointHandle {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<JointHandle, D::Error> {
+        Ok(JointHandle(Key::deserialize(d)?))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum BodyTypeDto {
+    Dynamic,
+    Kinematic,
+    Static,
+}
+
+impl Serialize for BodyType {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dto = match self {
+            BodyType::Dynamic => BodyTypeDto::Dynamic,
+            BodyType::Kinematic => BodyTypeDto::Kinematic,
+            BodyType::Static => BodyTypeDto::Static,
+        };
+        dto.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BodyType {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<BodyType, D::Error> {
+        Ok(match BodyTypeDto::deserialize(d)? {
+            BodyTypeDto::Dynamic => BodyType::Dynamic,
+            BodyTypeDto::Kinematic => BodyType::Kinematic,
+            BodyTypeDto::Static => BodyType::Static,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum CombineRuleDto {
+    Average,
+    Min,
+    Multiply,
+    Max,
+}
+
+impl Serialize for CombineRule {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dto = match self {
+            CombineRule::Average => CombineRuleDto::Average,
+            CombineRule::Min => CombineRuleDto::Min,
+            CombineRule::Multiply => CombineRuleDto::Multiply,
+            CombineRule::Max => CombineRuleDto::Max,
+        };
+        dto.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CombineRule {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CombineRule, D::Error> {
+        Ok(match CombineRuleDto::deserialize(d)? {
+            CombineRuleDto::Average => CombineRule::Average,
+            CombineRuleDto::Min => CombineRule::Min,
+            CombineRuleDto::Multiply => CombineRule::Multiply,
+            CombineRuleDto::Max => CombineRule::Max,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MaterialDto {
+    friction: f32,
+    restitution: f32,
+    density: f32,
+    friction_combine: CombineRule,
+    restitution_combine: CombineRule,
+}
+
+impl Serialize for Material {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        MaterialDto {
+            friction: self.friction,
+            restitution: self.restitution,
+            density: self.density,
+            friction_combine: self.friction_combine,
+            restitution_combine: self.restitution_combine,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Material {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Material, D::Error> {
+        let dto = MaterialDto::deserialize(d)?;
+        Ok(Material {
+            friction: dto.friction,
+            restitution: dto.restitution,
+            density: dto.density,
+            friction_combine: dto.friction_combine,
+            restitution_combine: dto.restitution_combine,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CollisionGroupsDto {
+    memberships: u32,
+    filter: u32,
+}
+
+impl Serialize for CollisionGroups {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        CollisionGroupsDto {
+            memberships: self.memberships,
+            filter: self.filter,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CollisionGroups {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CollisionGroups, D::Error> {
+        let dto = CollisionGroupsDto::deserialize(d)?;
+        Ok(CollisionGroups {
+            memberships: dto.memberships,
+            filter: dto.filter,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SolverConfigDto {
+    velocity_iterations: usize,
+    position_iterations: usize,
+    baumgarte: f32,
+    slop: f32,
+    max_position_correction: f32,
+    warm_starting: bool,
+    restitution_threshold: f32,
+    allow_sleep: bool,
+    sleep_linear_threshold: f32,
+    sleep_angular_threshold: f32,
+    sleep_time_threshold: f32,
+    ccd_enabled: bool,
+    ccd_max_substeps: usize,
+}
+
+impl Serialize for SolverConfig {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        SolverConfigDto {
+            velocity_iterations: self.velocity_iterations,
+            position_iterations: self.position_iterations,
+            baumgarte: self.baumgarte,
+            slop: self.slop,
+            max_position_correction: self.max_position_correction,
+            warm_starting: self.warm_starting,
+            restitution_threshold: self.restitution_threshold,
+            allow_sleep: self.allow_sleep,
+            sleep_linear_threshold: self.sleep_linear_threshold,
+            sleep_angular_threshold: self.sleep_angular_threshold,
+            sleep_time_threshold: self.sleep_time_threshold,
+            ccd_enabled: self.ccd_enabled,
+            ccd_max_substeps: self.ccd_max_substeps,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SolverConfig {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SolverConfig, D::Error> {
+        let dto = SolverConfigDto::deserialize(d)?;
+        Ok(SolverConfig {
+            velocity_iterations: dto.velocity_iterations,
+            position_iterations: dto.position_iterations,
+            baumgarte: dto.baumgarte,
+            slop: dto.slop,
+            max_position_correction: dto.max_position_correction,
+            warm_starting: dto.warm_starting,
+            restitution_threshold: dto.restitution_threshold,
+            allow_sleep: dto.allow_sleep,
+            sleep_linear_threshold: dto.sleep_linear_threshold,
+            sleep_angular_threshold: dto.sleep_angular_threshold,
+            sleep_time_threshold: dto.sleep_time_threshold,
+            ccd_enabled: dto.ccd_enabled,
+            ccd_max_substeps: dto.ccd_max_substeps,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum CollisionEventKindDto {
+    Started,
+    Persisting,
+    Ended,
+}
+
+impl Serialize for CollisionEventKind {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let dto = match self {
+            CollisionEventKind::Started => CollisionEventKindDto::Started,
+            CollisionEventKind::Persisting => CollisionEventKindDto::Persisting,
+            CollisionEventKind::Ended => CollisionEventKindDto::Ended,
+        };
+        dto.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CollisionEventKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CollisionEventKind, D::Error> {
+        Ok(match CollisionEventKindDto::deserialize(d)? {
+            CollisionEventKindDto::Started => CollisionEventKind::Started,
+            CollisionEventKindDto::Persisting => CollisionEventKind::Persisting,
+            CollisionEventKindDto::Ended => CollisionEventKind::Ended,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CollisionEventDto {
+    collider_a: ColliderHandle,
+    collider_b: ColliderHandle,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    kind: CollisionEventKind,
+    sensor: bool,
+}
+
+impl Serialize for CollisionEvent {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        CollisionEventDto {
+            collider_a: self.collider_a,
+            collider_b: self.collider_b,
+            body_a: self.body_a,
+            body_b: self.body_b,
+            kind: self.kind,
+            sensor: self.sensor,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CollisionEvent {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CollisionEvent, D::Error> {
+        let dto = CollisionEventDto::deserialize(d)?;
+        Ok(CollisionEvent {
+            collider_a: dto.collider_a,
+            collider_b: dto.collider_b,
+            body_a: dto.body_a,
+            body_b: dto.body_b,
+            kind: dto.kind,
+            sensor: dto.sensor,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct QueryFilterDto {
+    groups: CollisionGroups,
+    include_sensors: bool,
+    include_static: bool,
+    include_kinematic: bool,
+    include_dynamic: bool,
+    exclude_body: Option<BodyHandle>,
+    exclude_collider: Option<ColliderHandle>,
+}
+
+impl Serialize for QueryFilter {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        QueryFilterDto {
+            groups: self.groups,
+            include_sensors: self.include_sensors,
+            include_static: self.include_static,
+            include_kinematic: self.include_kinematic,
+            include_dynamic: self.include_dynamic,
+            exclude_body: self.exclude_body,
+            exclude_collider: self.exclude_collider,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for QueryFilter {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<QueryFilter, D::Error> {
+        let dto = QueryFilterDto::deserialize(d)?;
+        Ok(QueryFilter {
+            groups: dto.groups,
+            include_sensors: dto.include_sensors,
+            include_static: dto.include_static,
+            include_kinematic: dto.include_kinematic,
+            include_dynamic: dto.include_dynamic,
+            exclude_body: dto.exclude_body,
+            exclude_collider: dto.exclude_collider,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct JointMotorDto {
+    target_velocity: f32,
+    max_impulse: f32,
+}
+
+impl Serialize for JointMotor {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        JointMotorDto {
+            target_velocity: self.target_velocity,
+            max_impulse: self.max_impulse,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for JointMotor {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<JointMotor, D::Error> {
+        let dto = JointMotorDto::deserialize(d)?;
+        Ok(JointMotor {
+            target_velocity: dto.target_velocity,
+            max_impulse: dto.max_impulse,
+        })
+    }
+}

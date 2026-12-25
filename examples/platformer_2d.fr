@@ -1,0 +1,93 @@
+//! End-to-end 2D platformer example: ground, stairs, pendulum joint, sensor trigger, and a
+//! kinematic character controller.
+
+#[cfg(feature = "2d")]
+fn main() {
+    use math::Vec2;
+    use physics::{
+        CollisionEventKind, Material, QueryFilter,
+        d2::{CharacterController, Collider, Isometry, Joint, RigidBody, Shape, World},
+    };
+
+    let mut world = World::with_gravity(Vec2::new(0.0, -9.81));
+
+    // Static ground and a small step
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec2::new(0.0, -0.5)));
+    world
+        .add_collider(floor, Collider::new(Shape::cuboid(20.0, 0.5).unwrap()))
+        .unwrap();
+
+    let step = world.add_body(RigidBody::static_body().with_position(Vec2::new(3.0, 0.12)));
+    world
+        .add_collider(step, Collider::new(Shape::cuboid(1.5, 0.12).unwrap()))
+        .unwrap();
+
+    // Swinging pendulum suspended by a distance joint
+    let anchor = world.add_body(RigidBody::static_body().with_position(Vec2::new(-3.0, 5.0)));
+    let bob = world.add_body(RigidBody::dynamic().with_position(Vec2::new(-1.5, 5.0)));
+    world
+        .add_collider(
+            bob,
+            Collider::new(Shape::circle(0.35).unwrap()).with_material(Material::new(0.3, 0.4, 2.0)),
+        )
+        .unwrap();
+    world
+        .add_joint(Joint::distance(anchor, bob, Vec2::ZERO, Vec2::ZERO, 1.5))
+        .unwrap();
+
+    // Trigger sensor zone on top of the step
+    let goal = world.add_body(RigidBody::static_body().with_position(Vec2::new(3.5, 0.8)));
+    let goal_sensor = world
+        .add_collider(
+            goal,
+            Collider::new(Shape::cuboid(0.5, 0.6).unwrap()).with_sensor(true),
+        )
+        .unwrap();
+
+    // Kinematic player driven by CharacterController
+    let player_shape = Shape::capsule(0.4, 0.25).unwrap();
+    let player = world.add_body(RigidBody::kinematic().with_position(Vec2::new(0.0, 0.7)));
+    world
+        .add_collider(player, Collider::new(player_shape.clone()))
+        .unwrap();
+
+    let controller = CharacterController::new().with_step_height(0.3);
+    let filter = QueryFilter::all().exclude_body(player);
+
+    for frame in 0..90 {
+        let cur = world.body(player).unwrap().isometry();
+        let mv = world.move_character(
+            &controller,
+            &player_shape,
+            cur,
+            Vec2::new(0.08, -0.04),
+            filter,
+        );
+        let next = Isometry::new(cur.translation + mv.translation, 0.0);
+        world
+            .body_mut(player)
+            .unwrap()
+            .set_next_kinematic_isometry(next);
+
+        world.step(1.0 / 60.0);
+
+        for ev in world.events() {
+            if ev.sensor
+                && ev.kind == CollisionEventKind::Started
+                && (ev.collider_a == goal_sensor || ev.collider_b == goal_sensor)
+            {
+                println!("frame {}: player entered goal sensor!", frame);
+            }
+        }
+    }
+
+    let final_pos = world.body(player).unwrap().position();
+    let bob_pos = world.body(bob).unwrap().position();
+    println!("player final pos: ({:.2}, {:.2})", final_pos.x, final_pos.y);
+    println!("pendulum bob pos: ({:.2}, {:.2})", bob_pos.x, bob_pos.y);
+}
+
+#[cfg(not(feature = "2d"))]
+fn main() {
+    println!("Enable feature `2d` to run this example.");
+}

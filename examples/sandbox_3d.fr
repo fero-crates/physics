@@ -1,0 +1,94 @@
+//! End-to-end 3D sandbox example: triangle-mesh terrain, stacked crates, motorized hinge, and
+//! raycast queries.
+
+#[cfg(feature = "3d")]
+fn main() {
+    use math::Vec3;
+    use physics::{
+        JointMotor, Material, QueryFilter,
+        d3::{Collider, Joint, RigidBody, Shape, World},
+    };
+
+    let mut world = World::with_gravity(Vec3::new(0.0, -9.81, 0.0));
+
+    // Static triangle mesh floor
+    let terrain_mesh = Shape::triangle_mesh(
+        vec![
+            Vec3::new(-15.0, 0.0, -15.0),
+            Vec3::new(15.0, 0.0, -15.0),
+            Vec3::new(15.0, 0.0, 15.0),
+            Vec3::new(-15.0, 0.0, 15.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let terrain = world.add_body(RigidBody::static_body());
+    world
+        .add_collider(terrain, Collider::new(terrain_mesh))
+        .unwrap();
+
+    // Stack of 3 crates
+    let mut crates = Vec::new();
+    for i in 0..3 {
+        let c = world.add_body(RigidBody::dynamic().with_position(Vec3::new(
+            0.0,
+            0.5 + (i as f32) * 1.05,
+            0.0,
+        )));
+        world
+            .add_collider(
+                c,
+                Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap())
+                    .with_material(Material::new(0.7, 0.0, 1.0)),
+            )
+            .unwrap();
+        crates.push(c);
+    }
+
+    // Motorized spinning windmill arm on a 3D revolute joint
+    let post = world.add_body(RigidBody::static_body().with_position(Vec3::new(4.0, 2.0, 0.0)));
+    let blade = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::new(4.0, 2.0, 0.0))
+            .with_gravity_scale(0.0),
+    );
+    world
+        .add_collider(blade, Collider::new(Shape::cuboid(1.5, 0.15, 0.2).unwrap()))
+        .unwrap();
+    world
+        .add_joint(
+            Joint::revolute(post, blade, Vec3::ZERO, Vec3::ZERO, Vec3::Z, Vec3::Z)
+                .with_motor(JointMotor::new(2.5, 40.0)),
+        )
+        .unwrap();
+
+    for _ in 0..180 {
+        world.step(1.0 / 60.0);
+    }
+
+    let top_pos = world.body(crates[2]).unwrap().position();
+    println!(
+        "top crate settled at ({:.2}, {:.2}, {:.2}), sleeping={}",
+        top_pos.x,
+        top_pos.y,
+        top_pos.z,
+        world.body(crates[2]).unwrap().is_sleeping()
+    );
+
+    if let Some(hit) = world.ray_cast(
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::NEG_Y,
+        20.0,
+        QueryFilter::all(),
+    ) {
+        println!(
+            "top-down ray hit at y={:.2}, normal=({:.2}, {:.2}, {:.2})",
+            hit.point.y, hit.normal.x, hit.normal.y, hit.normal.z
+        );
+    }
+}
+
+#[cfg(not(feature = "3d"))]
+fn main() {
+    println!("Enable feature `3d` to run this example.");
+}

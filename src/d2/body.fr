@@ -1,0 +1,552 @@
+//! 2D rigid bodies and colliders.
+
+use math::Vec2;
+
+use crate::{
+    BodyHandle, BodyType, ColliderHandle, CollisionGroups, Material,
+    d2::{
+        shape::{MassProperties, Shape},
+        transform::Isometry,
+    },
+};
+
+/// A 2D rigid body simulated inside a [`World`](crate::d2::World).
+#[derive(Clone, Debug)]
+pub struct RigidBody {
+    pub(crate) body_type: BodyType,
+    pub(crate) position: Vec2,
+    pub(crate) rotation: f32,
+    pub(crate) linear_velocity: Vec2,
+    pub(crate) angular_velocity: f32,
+    pub(crate) force: Vec2,
+    pub(crate) torque: f32,
+    pub(crate) linear_damping: f32,
+    pub(crate) angular_damping: f32,
+    pub(crate) gravity_scale: f32,
+    pub(crate) lock_rotation: bool,
+    pub(crate) ccd_enabled: bool,
+    pub(crate) can_sleep: bool,
+    pub(crate) sleeping: bool,
+    pub(crate) sleep_timer: f32,
+    pub(crate) mass_props: MassProperties,
+    pub(crate) custom_mass: Option<MassProperties>,
+    pub(crate) next_kinematic_pose: Option<Isometry>,
+    pub(crate) colliders: Vec<ColliderHandle>,
+    /// Arbitrary 64-bit application identifier attached to this body.
+    pub user_data: u64,
+}
+
+impl RigidBody {
+    /// Creates a new dynamic rigid body at the origin.
+    pub fn dynamic() -> RigidBody {
+        RigidBody::new(BodyType::Dynamic)
+    }
+
+    /// Creates a new kinematic rigid body at the origin.
+    pub fn kinematic() -> RigidBody {
+        RigidBody::new(BodyType::Kinematic)
+    }
+
+    /// Creates a new static rigid body at the origin.
+    pub fn static_body() -> RigidBody {
+        RigidBody::new(BodyType::Static)
+    }
+
+    /// Creates a new rigid body with the specified [`BodyType`].
+    pub fn new(body_type: BodyType) -> RigidBody {
+        let default_mass = if body_type.is_dynamic() {
+            MassProperties::new(1.0, 1.0, Vec2::ZERO)
+        } else {
+            MassProperties::ZERO
+        };
+        RigidBody {
+            body_type,
+            position: Vec2::ZERO,
+            rotation: 0.0,
+            linear_velocity: Vec2::ZERO,
+            angular_velocity: 0.0,
+            force: Vec2::ZERO,
+            torque: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            gravity_scale: 1.0,
+            lock_rotation: false,
+            ccd_enabled: false,
+            can_sleep: true,
+            sleeping: false,
+            sleep_timer: 0.0,
+            mass_props: default_mass,
+            custom_mass: None,
+            next_kinematic_pose: None,
+            colliders: Vec::new(),
+            user_data: 0,
+        }
+    }
+
+    /// Builder: sets the initial world position.
+    #[inline]
+    pub fn with_position(mut self, position: Vec2) -> RigidBody {
+        self.position = position;
+        self
+    }
+
+    /// Builder: sets the initial world rotation in radians.
+    #[inline]
+    pub fn with_rotation(mut self, rotation: f32) -> RigidBody {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Builder: sets the initial rigid transform.
+    #[inline]
+    pub fn with_isometry(mut self, iso: Isometry) -> RigidBody {
+        self.position = iso.translation;
+        self.rotation = iso.rotation;
+        self
+    }
+
+    /// Builder: sets the initial linear velocity.
+    #[inline]
+    pub fn with_linear_velocity(mut self, velocity: Vec2) -> RigidBody {
+        self.linear_velocity = velocity;
+        self
+    }
+
+    /// Builder: sets the initial angular velocity (rad/s).
+    #[inline]
+    pub fn with_angular_velocity(mut self, angular_velocity: f32) -> RigidBody {
+        self.angular_velocity = angular_velocity;
+        self
+    }
+
+    /// Builder: sets linear damping factor.
+    #[inline]
+    pub fn with_linear_damping(mut self, damping: f32) -> RigidBody {
+        self.linear_damping = damping.max(0.0);
+        self
+    }
+
+    /// Builder: sets angular damping factor.
+    #[inline]
+    pub fn with_angular_damping(mut self, damping: f32) -> RigidBody {
+        self.angular_damping = damping.max(0.0);
+        self
+    }
+
+    /// Builder: sets the multiplier applied to world gravity.
+    #[inline]
+    pub fn with_gravity_scale(mut self, scale: f32) -> RigidBody {
+        self.gravity_scale = scale;
+        self
+    }
+
+    /// Builder: locks or unlocks rotation around the Z axis.
+    #[inline]
+    pub fn with_lock_rotation(mut self, lock: bool) -> RigidBody {
+        self.lock_rotation = lock;
+        self
+    }
+
+    /// Builder: enables or disables continuous collision detection (CCD) for this body.
+    #[inline]
+    pub fn with_ccd(mut self, enabled: bool) -> RigidBody {
+        self.ccd_enabled = enabled;
+        self
+    }
+
+    /// Builder: controls whether this body is allowed to sleep when at rest.
+    #[inline]
+    pub fn with_can_sleep(mut self, can_sleep: bool) -> RigidBody {
+        self.can_sleep = can_sleep;
+        self
+    }
+
+    /// Builder: overrides automatic collider-derived mass properties.
+    #[inline]
+    pub fn with_mass_properties(mut self, props: MassProperties) -> RigidBody {
+        self.custom_mass = Some(props);
+        if self.body_type.is_dynamic() {
+            self.mass_props = props;
+        }
+        self
+    }
+
+    /// Builder: sets the application `user_data` value.
+    #[inline]
+    pub fn with_user_data(mut self, user_data: u64) -> RigidBody {
+        self.user_data = user_data;
+        self
+    }
+
+    /// Returns this body's [`BodyType`].
+    #[inline]
+    pub fn body_type(&self) -> BodyType {
+        self.body_type
+    }
+
+    /// Returns the world position of this body's origin.
+    #[inline]
+    pub fn position(&self) -> Vec2 {
+        self.position
+    }
+
+    /// Returns the world rotation angle in radians.
+    #[inline]
+    pub fn rotation(&self) -> f32 {
+        self.rotation
+    }
+
+    /// Returns the world [`Isometry`] of this body.
+    #[inline]
+    pub fn isometry(&self) -> Isometry {
+        Isometry::new(self.position, self.rotation)
+    }
+
+    /// Returns the world-space center of mass.
+    #[inline]
+    pub fn world_center_of_mass(&self) -> Vec2 {
+        self.isometry().transform_point(self.mass_props.local_com)
+    }
+
+    /// Returns the linear velocity.
+    #[inline]
+    pub fn linear_velocity(&self) -> Vec2 {
+        self.linear_velocity
+    }
+
+    /// Returns the angular velocity in radians per second.
+    #[inline]
+    pub fn angular_velocity(&self) -> f32 {
+        self.angular_velocity
+    }
+
+    /// Returns the effective mass properties.
+    #[inline]
+    pub fn mass_properties(&self) -> MassProperties {
+        self.mass_props
+    }
+
+    /// Returns the inverse mass (`0.0` for static or kinematic bodies).
+    #[inline]
+    pub fn inv_mass(&self) -> f32 {
+        if self.body_type.is_dynamic() {
+            self.mass_props.inv_mass
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the inverse moment of inertia (`0.0` if static, kinematic, or rotation-locked).
+    #[inline]
+    pub fn inv_inertia(&self) -> f32 {
+        if self.body_type.is_dynamic() && !self.lock_rotation {
+            self.mass_props.inv_inertia
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` if this body is currently asleep.
+    #[inline]
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
+    /// Returns `true` if CCD is enabled for this body.
+    #[inline]
+    pub fn is_ccd_enabled(&self) -> bool {
+        self.ccd_enabled
+    }
+
+    /// Returns handles to all colliders attached to this body.
+    #[inline]
+    pub fn colliders(&self) -> &[ColliderHandle] {
+        &self.colliders
+    }
+
+    /// Teleports the body to `position` and wakes it up.
+    #[inline]
+    pub fn set_position(&mut self, position: Vec2) {
+        self.position = position;
+        self.wake_up();
+    }
+
+    /// Teleports the body to `rotation` (radians) and wakes it up.
+    #[inline]
+    pub fn set_rotation(&mut self, rotation: f32) {
+        self.rotation = rotation;
+        self.wake_up();
+    }
+
+    /// Teleports the body to `iso` and wakes it up.
+    #[inline]
+    pub fn set_isometry(&mut self, iso: Isometry) {
+        self.position = iso.translation;
+        self.rotation = iso.rotation;
+        self.wake_up();
+    }
+
+    /// Schedules a smooth kinematic move to `target` over the next simulation step.
+    ///
+    /// During `World::step(dt)`, linear and angular velocities are derived automatically so
+    /// colliding dynamic bodies receive accurate momentum transfer.
+    #[inline]
+    pub fn set_next_kinematic_isometry(&mut self, target: Isometry) {
+        if self.body_type.is_kinematic() {
+            self.next_kinematic_pose = Some(target);
+            self.wake_up();
+        }
+    }
+
+    /// Sets the linear velocity and wakes the body.
+    #[inline]
+    pub fn set_linear_velocity(&mut self, velocity: Vec2) {
+        if !self.body_type.is_static() {
+            self.linear_velocity = velocity;
+            self.wake_up();
+        }
+    }
+
+    /// Sets the angular velocity (rad/s) and wakes the body.
+    #[inline]
+    pub fn set_angular_velocity(&mut self, angular_velocity: f32) {
+        if !self.body_type.is_static() {
+            self.angular_velocity = angular_velocity;
+            self.wake_up();
+        }
+    }
+
+    /// Wakes the body from sleep and resets its sleep timer.
+    #[inline]
+    pub fn wake_up(&mut self) {
+        self.sleeping = false;
+        self.sleep_timer = 0.0;
+    }
+
+    /// Forces a dynamic body into sleep and zeros its velocity and accumulated forces.
+    #[inline]
+    pub fn sleep(&mut self) {
+        if self.body_type.is_dynamic() && self.can_sleep {
+            self.sleeping = true;
+            self.linear_velocity = Vec2::ZERO;
+            self.angular_velocity = 0.0;
+            self.force = Vec2::ZERO;
+            self.torque = 0.0;
+        }
+    }
+
+    /// Accumulates a continuous world-space force acting at the center of mass.
+    #[inline]
+    pub fn apply_force(&mut self, force: Vec2) {
+        if self.body_type.is_dynamic() {
+            self.force += force;
+            self.wake_up();
+        }
+    }
+
+    /// Accumulates a continuous world-space force acting at world point `point`.
+    #[inline]
+    pub fn apply_force_at_point(&mut self, force: Vec2, point: Vec2) {
+        if self.body_type.is_dynamic() {
+            self.force += force;
+            let r = point - self.world_center_of_mass();
+            self.torque += r.perp_dot(force);
+            self.wake_up();
+        }
+    }
+
+    /// Accumulates a continuous torque around the Z axis.
+    #[inline]
+    pub fn apply_torque(&mut self, torque: f32) {
+        if self.body_type.is_dynamic() {
+            self.torque += torque;
+            self.wake_up();
+        }
+    }
+
+    /// Immediately applies a linear impulse at the center of mass.
+    #[inline]
+    pub fn apply_impulse(&mut self, impulse: Vec2) {
+        if self.body_type.is_dynamic() {
+            self.linear_velocity += impulse * self.inv_mass();
+            self.wake_up();
+        }
+    }
+
+    /// Immediately applies a world-space impulse at world point `point`.
+    #[inline]
+    pub fn apply_impulse_at_point(&mut self, impulse: Vec2, point: Vec2) {
+        if self.body_type.is_dynamic() {
+            self.linear_velocity += impulse * self.inv_mass();
+            let r = point - self.world_center_of_mass();
+            self.angular_velocity += r.perp_dot(impulse) * self.inv_inertia();
+            self.wake_up();
+        }
+    }
+
+    /// Immediately applies an angular impulse around the Z axis.
+    #[inline]
+    pub fn apply_angular_impulse(&mut self, impulse: f32) {
+        if self.body_type.is_dynamic() {
+            self.angular_velocity += impulse * self.inv_inertia();
+            self.wake_up();
+        }
+    }
+
+    /// Computes the world-space velocity of a point rigidly attached to this body.
+    #[inline]
+    pub fn velocity_at_point(&self, world_point: Vec2) -> Vec2 {
+        let r = world_point - self.world_center_of_mass();
+        self.linear_velocity + Vec2::new(-self.angular_velocity * r.y, self.angular_velocity * r.x)
+    }
+
+    /// Rotates the body by `delta_angle` radians around its world center of mass.
+    #[inline]
+    pub(crate) fn rotate_around_com(&mut self, delta_angle: f32) {
+        if delta_angle == 0.0 || self.lock_rotation {
+            return;
+        }
+        if self.mass_props.local_com.length_squared() > 1e-12 {
+            let old_com = self.world_center_of_mass();
+            self.rotation += delta_angle;
+            let new_com = self.world_center_of_mass();
+            self.position += old_com - new_com;
+        } else {
+            self.rotation += delta_angle;
+        }
+    }
+}
+
+/// A 2D collision fixture attached to a [`RigidBody`].
+#[derive(Clone, Debug)]
+pub struct Collider {
+    pub(crate) body: BodyHandle,
+    pub(crate) shape: Shape,
+    pub(crate) local_isometry: Isometry,
+    pub(crate) material: Material,
+    pub(crate) groups: CollisionGroups,
+    pub(crate) is_sensor: bool,
+    pub(crate) bvh_proxy: i32,
+    /// Arbitrary 64-bit application identifier attached to this collider.
+    pub user_data: u64,
+}
+
+impl Collider {
+    /// Creates a collider with the given [`Shape`] and default material and collision groups.
+    pub fn new(shape: Shape) -> Collider {
+        Collider {
+            body: BodyHandle::NULL,
+            shape,
+            local_isometry: Isometry::IDENTITY,
+            material: Material::default(),
+            groups: CollisionGroups::ALL,
+            is_sensor: false,
+            bvh_proxy: -1,
+            user_data: 0,
+        }
+    }
+
+    /// Builder: sets the collider's position relative to its parent body.
+    #[inline]
+    pub fn with_translation(mut self, translation: Vec2) -> Collider {
+        self.local_isometry.translation = translation;
+        self
+    }
+
+    /// Builder: sets the collider's rotation (radians) relative to its parent body.
+    #[inline]
+    pub fn with_rotation(mut self, rotation: f32) -> Collider {
+        self.local_isometry.rotation = rotation;
+        self
+    }
+
+    /// Builder: sets the collider's local [`Isometry`] relative to its parent body.
+    #[inline]
+    pub fn with_local_isometry(mut self, iso: Isometry) -> Collider {
+        self.local_isometry = iso;
+        self
+    }
+
+    /// Builder: sets the surface [`Material`].
+    #[inline]
+    pub fn with_material(mut self, material: Material) -> Collider {
+        self.material = material;
+        self
+    }
+
+    /// Builder: sets the [`CollisionGroups`] layer bitmasks.
+    #[inline]
+    pub fn with_groups(mut self, groups: CollisionGroups) -> Collider {
+        self.groups = groups;
+        self
+    }
+
+    /// Builder: marks this collider as a sensor (trigger volume generating events without physical
+    /// impulse response).
+    #[inline]
+    pub fn with_sensor(mut self, is_sensor: bool) -> Collider {
+        self.is_sensor = is_sensor;
+        self
+    }
+
+    /// Builder: sets the application `user_data` value.
+    #[inline]
+    pub fn with_user_data(mut self, user_data: u64) -> Collider {
+        self.user_data = user_data;
+        self
+    }
+
+    /// Returns the handle of the parent rigid body.
+    #[inline]
+    pub fn body(&self) -> BodyHandle {
+        self.body
+    }
+
+    /// Returns a reference to the collider's [`Shape`].
+    #[inline]
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Returns the collider's transform relative to its parent body.
+    #[inline]
+    pub fn local_isometry(&self) -> Isometry {
+        self.local_isometry
+    }
+
+    /// Returns the collider's surface [`Material`].
+    #[inline]
+    pub fn material(&self) -> Material {
+        self.material
+    }
+
+    /// Sets the collider's surface [`Material`].
+    #[inline]
+    pub fn set_material(&mut self, material: Material) {
+        self.material = material;
+    }
+
+    /// Returns the collider's [`CollisionGroups`].
+    #[inline]
+    pub fn groups(&self) -> CollisionGroups {
+        self.groups
+    }
+
+    /// Sets the collider's [`CollisionGroups`].
+    #[inline]
+    pub fn set_groups(&mut self, groups: CollisionGroups) {
+        self.groups = groups;
+    }
+
+    /// Returns `true` if this collider is a sensor.
+    #[inline]
+    pub fn is_sensor(&self) -> bool {
+        self.is_sensor
+    }
+
+    /// Sets whether this collider acts as a sensor.
+    #[inline]
+    pub fn set_sensor(&mut self, is_sensor: bool) {
+        self.is_sensor = is_sensor;
+    }
+}

@@ -1,0 +1,654 @@
+//! Dimension-agnostic core types shared by the 2D and 3D physics engines.
+
+use std::fmt;
+
+use slotmap::Key;
+
+/// Generational handle identifying a rigid body in a physics world.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct BodyHandle(pub(crate) Key);
+
+impl BodyHandle {
+    /// A null handle that never refers to any rigid body.
+    pub const NULL: BodyHandle = BodyHandle(Key::NULL);
+
+    /// Returns `true` if this handle is [`BodyHandle::NULL`].
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Packs the handle into a 64-bit integer.
+    #[inline]
+    pub fn to_bits(self) -> u64 {
+        self.0.to_bits()
+    }
+
+    /// Unpacks a handle previously created by [`BodyHandle::to_bits`].
+    #[inline]
+    pub fn from_bits(bits: u64) -> BodyHandle {
+        BodyHandle(Key::from_bits(bits))
+    }
+
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    #[inline]
+    pub(crate) fn key(self) -> Key {
+        self.0
+    }
+}
+
+/// Generational handle identifying a collider attached to a rigid body.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ColliderHandle(pub(crate) Key);
+
+impl ColliderHandle {
+    /// A null handle that never refers to any collider.
+    pub const NULL: ColliderHandle = ColliderHandle(Key::NULL);
+
+    /// Returns `true` if this handle is [`ColliderHandle::NULL`].
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Packs the handle into a 64-bit integer.
+    #[inline]
+    pub fn to_bits(self) -> u64 {
+        self.0.to_bits()
+    }
+
+    /// Unpacks a handle previously created by [`ColliderHandle::to_bits`].
+    #[inline]
+    pub fn from_bits(bits: u64) -> ColliderHandle {
+        ColliderHandle(Key::from_bits(bits))
+    }
+
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    #[inline]
+    pub(crate) fn key(self) -> Key {
+        self.0
+    }
+}
+
+/// Generational handle identifying a joint connecting two rigid bodies.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct JointHandle(pub(crate) Key);
+
+impl JointHandle {
+    /// A null handle that never refers to any joint.
+    pub const NULL: JointHandle = JointHandle(Key::NULL);
+
+    /// Returns `true` if this handle is [`JointHandle::NULL`].
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Packs the handle into a 64-bit integer.
+    #[inline]
+    pub fn to_bits(self) -> u64 {
+        self.0.to_bits()
+    }
+
+    /// Unpacks a handle previously created by [`JointHandle::to_bits`].
+    #[inline]
+    pub fn from_bits(bits: u64) -> JointHandle {
+        JointHandle(Key::from_bits(bits))
+    }
+
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    #[inline]
+    pub(crate) fn key(self) -> Key {
+        self.0
+    }
+}
+
+/// Motion behavior of a rigid body.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BodyType {
+    /// Simulated by forces, gravity, impulses, collisions, and joints.
+    #[default]
+    Dynamic,
+    /// Driven by user-specified velocity or target pose with infinite mass.
+    Kinematic,
+    /// Immovable geometry with infinite mass and zero velocity.
+    Static,
+}
+
+impl BodyType {
+    /// Returns `true` if this body is [`BodyType::Dynamic`].
+    #[inline]
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, BodyType::Dynamic)
+    }
+
+    /// Returns `true` if this body is [`BodyType::Kinematic`].
+    #[inline]
+    pub fn is_kinematic(self) -> bool {
+        matches!(self, BodyType::Kinematic)
+    }
+
+    /// Returns `true` if this body is [`BodyType::Static`].
+    #[inline]
+    pub fn is_static(self) -> bool {
+        matches!(self, BodyType::Static)
+    }
+}
+
+/// Rule controlling how friction or restitution values of two colliding materials are combined.
+///
+/// When two colliders specify different rules, the higher-precedence rule wins in the order
+/// [`CombineRule::Max`] > [`CombineRule::Multiply`] > [`CombineRule::Min`] >
+/// [`CombineRule::Average`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum CombineRule {
+    /// Arithmetic mean `(a + b) * 0.5`.
+    #[default]
+    Average,
+    /// Smaller of the two values `a.min(b)`.
+    Min,
+    /// Product `a * b`.
+    Multiply,
+    /// Larger of the two values `a.max(b)`.
+    Max,
+}
+
+impl CombineRule {
+    #[inline]
+    fn precedence(self) -> u8 {
+        match self {
+            CombineRule::Average => 0,
+            CombineRule::Min => 1,
+            CombineRule::Multiply => 2,
+            CombineRule::Max => 3,
+        }
+    }
+
+    /// Combines scalar material properties `a` and `b` using the higher-precedence rule.
+    #[inline]
+    pub fn combine(self, other: CombineRule, a: f32, b: f32) -> f32 {
+        let rule = if self.precedence() >= other.precedence() {
+            self
+        } else {
+            other
+        };
+        match rule {
+            CombineRule::Average => 0.5 * (a + b),
+            CombineRule::Min => a.min(b),
+            CombineRule::Multiply => a * b,
+            CombineRule::Max => a.max(b),
+        }
+    }
+}
+
+/// Physical surface and mass properties of a collider.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Material {
+    /// Coulomb friction coefficient (typically in `[0.0, 1.0+]`).
+    pub friction: f32,
+    /// Coefficient of restitution / bounciness (typically in `[0.0, 1.0]`).
+    pub restitution: f32,
+    /// Mass density (mass per unit area in 2D, or per unit volume in 3D).
+    pub density: f32,
+    /// Rule used to combine friction with another collider.
+    pub friction_combine: CombineRule,
+    /// Rule used to combine restitution with another collider.
+    pub restitution_combine: CombineRule,
+}
+
+impl Default for Material {
+    fn default() -> Material {
+        Material {
+            friction: 0.5,
+            restitution: 0.0,
+            density: 1.0,
+            friction_combine: CombineRule::Average,
+            restitution_combine: CombineRule::Average,
+        }
+    }
+}
+
+impl Material {
+    /// Creates a material with the given `friction`, `restitution`, and `density`.
+    #[inline]
+    pub fn new(friction: f32, restitution: f32, density: f32) -> Material {
+        Material {
+            friction: friction.max(0.0),
+            restitution: restitution.max(0.0),
+            density: density.max(0.0),
+            friction_combine: CombineRule::Average,
+            restitution_combine: CombineRule::Average,
+        }
+    }
+
+    /// Sets the friction coefficient.
+    #[inline]
+    pub fn with_friction(mut self, friction: f32) -> Material {
+        self.friction = friction.max(0.0);
+        self
+    }
+
+    /// Sets the restitution (bounciness) coefficient.
+    #[inline]
+    pub fn with_restitution(mut self, restitution: f32) -> Material {
+        self.restitution = restitution.max(0.0);
+        self
+    }
+
+    /// Sets the density used for automatic mass and inertia computation.
+    #[inline]
+    pub fn with_density(mut self, density: f32) -> Material {
+        self.density = density.max(0.0);
+        self
+    }
+
+    /// Sets the friction combine rule.
+    #[inline]
+    pub fn with_friction_combine(mut self, rule: CombineRule) -> Material {
+        self.friction_combine = rule;
+        self
+    }
+
+    /// Sets the restitution combine rule.
+    #[inline]
+    pub fn with_restitution_combine(mut self, rule: CombineRule) -> Material {
+        self.restitution_combine = rule;
+        self
+    }
+
+    /// Combines friction coefficients of `self` and `other`.
+    #[inline]
+    pub fn combine_friction(self, other: Material) -> f32 {
+        self.friction_combine
+            .combine(other.friction_combine, self.friction, other.friction)
+    }
+
+    /// Combines restitution coefficients of `self` and `other`.
+    #[inline]
+    pub fn combine_restitution(self, other: Material) -> f32 {
+        self.restitution_combine.combine(
+            other.restitution_combine,
+            self.restitution,
+            other.restitution,
+        )
+    }
+}
+
+/// Bitmask-based collision filtering using 32 membership layers and a 32-bit interaction mask.
+///
+/// Two colliders `a` and `b` interact if and only if
+/// `(a.memberships & b.filter) != 0 && (b.memberships & a.filter) != 0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CollisionGroups {
+    /// Bitmask of layers this collider belongs to.
+    pub memberships: u32,
+    /// Bitmask of layers this collider is allowed to interact with.
+    pub filter: u32,
+}
+
+impl CollisionGroups {
+    /// Belongs to all 32 layers and collides with all 32 layers.
+    pub const ALL: CollisionGroups = CollisionGroups {
+        memberships: u32::MAX,
+        filter: u32::MAX,
+    };
+
+    /// Belongs to no layers and collides with nothing.
+    pub const NONE: CollisionGroups = CollisionGroups {
+        memberships: 0,
+        filter: 0,
+    };
+
+    /// Creates collision groups with explicit `memberships` and `filter` bitmasks.
+    #[inline]
+    pub const fn new(memberships: u32, filter: u32) -> CollisionGroups {
+        CollisionGroups {
+            memberships,
+            filter,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` are permitted to collide or overlap.
+    #[inline]
+    pub const fn interacts(self, other: CollisionGroups) -> bool {
+        (self.memberships & other.filter) != 0 && (other.memberships & self.filter) != 0
+    }
+}
+
+impl Default for CollisionGroups {
+    fn default() -> CollisionGroups {
+        CollisionGroups::ALL
+    }
+}
+
+/// Configuration parameters for the physics solver, sleeping, and continuous collision detection.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SolverConfig {
+    /// Number of sequential impulse velocity iterations per step.
+    pub velocity_iterations: usize,
+    /// Number of position-correction iterations per step.
+    pub position_iterations: usize,
+    /// Baumgarte stabilization factor for positional drift in velocity solving (`[0.0, 1.0]`).
+    pub baumgarte: f32,
+    /// Allowed penetration slop before position correction kicks in.
+    pub slop: f32,
+    /// Maximum positional correction per iteration to prevent explosive separation.
+    pub max_position_correction: f32,
+    /// Whether to warm-start contact impulses from the previous frame's manifold cache.
+    pub warm_starting: bool,
+    /// Relative impact speed below which restitution is clamped to zero (prevents jitter).
+    pub restitution_threshold: f32,
+    /// Enables automatic sleeping for resting bodies.
+    pub allow_sleep: bool,
+    /// Linear speed threshold below which a body accumulates sleep time.
+    pub sleep_linear_threshold: f32,
+    /// Angular speed threshold (rad/s) below which a body accumulates sleep time.
+    pub sleep_angular_threshold: f32,
+    /// Continuous duration (seconds) a body must remain below thresholds before sleeping.
+    pub sleep_time_threshold: f32,
+    /// Enables continuous collision detection (TOI clamping) for CCD-marked dynamic bodies.
+    pub ccd_enabled: bool,
+    /// Maximum CCD sub-steps per simulation step.
+    pub ccd_max_substeps: usize,
+}
+
+impl Default for SolverConfig {
+    fn default() -> SolverConfig {
+        SolverConfig {
+            velocity_iterations: 8,
+            position_iterations: 3,
+            baumgarte: 0.2,
+            slop: 0.005,
+            max_position_correction: 0.2,
+            warm_starting: true,
+            restitution_threshold: 1.0,
+            allow_sleep: true,
+            sleep_linear_threshold: 0.05,
+            sleep_angular_threshold: 0.05,
+            sleep_time_threshold: 0.5,
+            ccd_enabled: true,
+            ccd_max_substeps: 4,
+        }
+    }
+}
+
+/// Lifecycle phase of a [`CollisionEvent`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CollisionEventKind {
+    /// Two colliders began touching or overlapping this step.
+    Started,
+    /// Two colliders continued touching or overlapping from the previous step.
+    Persisting,
+    /// Two colliders stopped touching or overlapping this step.
+    Ended,
+}
+
+/// Contact or trigger overlap event emitted during `World::step`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CollisionEvent {
+    /// First collider in canonical handle order.
+    pub collider_a: ColliderHandle,
+    /// Second collider in canonical handle order.
+    pub collider_b: ColliderHandle,
+    /// Body owning `collider_a`.
+    pub body_a: BodyHandle,
+    /// Body owning `collider_b`.
+    pub body_b: BodyHandle,
+    /// Whether the interaction started, persisted, or ended.
+    pub kind: CollisionEventKind,
+    /// `true` if either collider is a sensor (trigger volume with no physical response).
+    pub sensor: bool,
+}
+
+/// Filter controlling which colliders participate in spatial queries and character movement.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct QueryFilter {
+    /// Collision groups tested against each candidate collider.
+    pub groups: CollisionGroups,
+    /// Whether sensor (trigger) colliders are included in results.
+    pub include_sensors: bool,
+    /// Whether colliders attached to static bodies are included.
+    pub include_static: bool,
+    /// Whether colliders attached to kinematic bodies are included.
+    pub include_kinematic: bool,
+    /// Whether colliders attached to dynamic bodies are included.
+    pub include_dynamic: bool,
+    /// Optional body handle to exclude from results (e.g., the querying entity itself).
+    pub exclude_body: Option<BodyHandle>,
+    /// Optional collider handle to exclude from results.
+    pub exclude_collider: Option<ColliderHandle>,
+}
+
+impl Default for QueryFilter {
+    fn default() -> QueryFilter {
+        QueryFilter::all()
+    }
+}
+
+impl QueryFilter {
+    /// Matches all non-sensor colliders of any body type and any collision group.
+    #[inline]
+    pub const fn all() -> QueryFilter {
+        QueryFilter {
+            groups: CollisionGroups::ALL,
+            include_sensors: false,
+            include_static: true,
+            include_kinematic: true,
+            include_dynamic: true,
+            exclude_body: None,
+            exclude_collider: None,
+        }
+    }
+
+    /// Sets the collision groups used to filter colliders.
+    #[inline]
+    pub const fn with_groups(mut self, groups: CollisionGroups) -> QueryFilter {
+        self.groups = groups;
+        self
+    }
+
+    /// Controls whether sensor colliders are included.
+    #[inline]
+    pub const fn with_sensors(mut self, include_sensors: bool) -> QueryFilter {
+        self.include_sensors = include_sensors;
+        self
+    }
+
+    /// Excludes all colliders belonging to `body`.
+    #[inline]
+    pub const fn exclude_body(mut self, body: BodyHandle) -> QueryFilter {
+        self.exclude_body = Some(body);
+        self
+    }
+
+    /// Excludes a specific `collider`.
+    #[inline]
+    pub const fn exclude_collider(mut self, collider: ColliderHandle) -> QueryFilter {
+        self.exclude_collider = Some(collider);
+        self
+    }
+
+    /// Restricts results to static bodies only.
+    #[inline]
+    pub const fn only_static(mut self) -> QueryFilter {
+        self.include_static = true;
+        self.include_kinematic = false;
+        self.include_dynamic = false;
+        self
+    }
+
+    /// Restricts results to dynamic bodies only.
+    #[inline]
+    pub const fn only_dynamic(mut self) -> QueryFilter {
+        self.include_static = false;
+        self.include_kinematic = false;
+        self.include_dynamic = true;
+        self
+    }
+
+    /// Tests whether a candidate collider passes this filter.
+    #[inline]
+    pub fn matches(
+        &self,
+        collider: ColliderHandle,
+        body: BodyHandle,
+        body_type: BodyType,
+        groups: CollisionGroups,
+        is_sensor: bool,
+    ) -> bool {
+        if is_sensor && !self.include_sensors {
+            return false;
+        }
+        if self.exclude_collider == Some(collider) || self.exclude_body == Some(body) {
+            return false;
+        }
+        let type_ok = match body_type {
+            BodyType::Static => self.include_static,
+            BodyType::Kinematic => self.include_kinematic,
+            BodyType::Dynamic => self.include_dynamic,
+        };
+        type_ok && self.groups.interacts(groups)
+    }
+}
+
+/// Motor drive parameters for revolute (hinge) and prismatic (slider) joints.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct JointMotor {
+    /// Target angular velocity (rad/s) for revolute joints, or linear velocity (m/s) for
+    /// prismatic joints.
+    pub target_velocity: f32,
+    /// Maximum impulse magnitude the motor may apply per simulation step.
+    pub max_impulse: f32,
+}
+
+impl JointMotor {
+    /// Creates a joint motor with `target_velocity` and `max_impulse`.
+    #[inline]
+    pub fn new(target_velocity: f32, max_impulse: f32) -> JointMotor {
+        JointMotor {
+            target_velocity,
+            max_impulse: max_impulse.max(0.0),
+        }
+    }
+}
+
+/// Errors returned by fallible physics construction and world mutation APIs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhysicsError {
+    /// The supplied rigid body handle does not exist in the world.
+    InvalidBody(BodyHandle),
+    /// The supplied collider handle does not exist in the world.
+    InvalidCollider(ColliderHandle),
+    /// The supplied joint handle does not exist in the world.
+    InvalidJoint(JointHandle),
+    /// A shape could not be constructed due to invalid or degenerate geometry.
+    InvalidShape(&'static str),
+    /// A configuration or joint parameter was invalid (e.g., negative length or same body twice).
+    InvalidParameter(&'static str),
+}
+
+impl fmt::Display for PhysicsError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            PhysicsError::InvalidBody(_) => f.write_str("invalid rigid body handle"),
+            PhysicsError::InvalidCollider(_) => f.write_str("invalid collider handle"),
+            PhysicsError::InvalidJoint(_) => f.write_str("invalid joint handle"),
+            PhysicsError::InvalidShape(msg) => write!(f, "invalid shape: {}", msg),
+            PhysicsError::InvalidParameter(msg) => write!(f, "invalid parameter: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for PhysicsError {}
+
+/// Canonical ordering of a collider pair so `(a, b)` and `(b, a)` share one key.
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[inline]
+pub(crate) fn canonical_pair(
+    a: ColliderHandle,
+    b: ColliderHandle,
+) -> (ColliderHandle, ColliderHandle) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_rule_precedence() {
+        assert!((CombineRule::Average.combine(CombineRule::Average, 0.2, 0.8) - 0.5).abs() < 1e-6);
+        assert!((CombineRule::Average.combine(CombineRule::Min, 0.2, 0.8) - 0.2).abs() < 1e-6);
+        assert!((CombineRule::Min.combine(CombineRule::Multiply, 0.5, 0.4) - 0.2).abs() < 1e-6);
+        assert!((CombineRule::Multiply.combine(CombineRule::Max, 0.2, 0.8) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn collision_groups_symmetry() {
+        let player = CollisionGroups::new(0b0001, 0b0110);
+        let wall = CollisionGroups::new(0b0010, 0b0001);
+        let ghost = CollisionGroups::new(0b0100, 0b0100);
+        assert!(player.interacts(wall));
+        assert!(wall.interacts(player));
+        assert!(!player.interacts(ghost));
+        assert!(!CollisionGroups::NONE.interacts(CollisionGroups::ALL));
+    }
+
+    #[test]
+    fn handles_body_type_material_filter_and_errors() {
+        assert!(BodyHandle::NULL.is_null());
+        assert!(ColliderHandle::NULL.is_null());
+        assert!(JointHandle::NULL.is_null());
+
+        let bh = BodyHandle::from_bits(0x0001_0000_0005);
+        assert!(!bh.is_null());
+        assert_eq!(BodyHandle::from_bits(bh.to_bits()), bh);
+        let ch = ColliderHandle::from_bits(0x0003_0000_0007);
+        assert!(!ch.is_null());
+        assert_eq!(ColliderHandle::from_bits(ch.to_bits()), ch);
+        let jh = JointHandle::from_bits(0x0005_0000_0009);
+        assert!(!jh.is_null());
+        assert_eq!(JointHandle::from_bits(jh.to_bits()), jh);
+
+        assert!(BodyType::Dynamic.is_dynamic() && !BodyType::Dynamic.is_static());
+        assert!(BodyType::Kinematic.is_kinematic() && !BodyType::Kinematic.is_dynamic());
+        assert!(BodyType::Static.is_static() && !BodyType::Static.is_kinematic());
+
+        let m1 = Material::default()
+            .with_friction(0.4)
+            .with_restitution(0.2)
+            .with_density(2.0)
+            .with_friction_combine(CombineRule::Multiply)
+            .with_restitution_combine(CombineRule::Max);
+        let m2 = Material::new(0.5, 0.8, 1.0);
+        assert!((m1.combine_friction(m2) - 0.2).abs() < 1e-6);
+        assert!((m1.combine_restitution(m2) - 0.8).abs() < 1e-6);
+        assert!((m1.density - 2.0).abs() < 1e-6);
+
+        let f_static = QueryFilter::all().only_static();
+        assert!(f_static.matches(ch, bh, BodyType::Static, CollisionGroups::ALL, false));
+        assert!(!f_static.matches(ch, bh, BodyType::Dynamic, CollisionGroups::ALL, false));
+        assert!(!f_static.matches(ch, bh, BodyType::Static, CollisionGroups::ALL, true));
+
+        let f_dyn_sensor = QueryFilter::all()
+            .only_dynamic()
+            .with_sensors(true)
+            .with_groups(CollisionGroups::new(0b01, 0b01))
+            .exclude_collider(ColliderHandle::from_bits(99));
+        assert!(f_dyn_sensor.matches(ch, bh, BodyType::Dynamic, CollisionGroups::new(0b01, 0b01), true));
+        assert!(!f_dyn_sensor.matches(
+            ColliderHandle::from_bits(99),
+            bh,
+            BodyType::Dynamic,
+            CollisionGroups::ALL,
+            false
+        ));
+        assert!(!f_dyn_sensor.matches(ch, bh, BodyType::Kinematic, CollisionGroups::ALL, false));
+
+        assert!(!format!("{}", PhysicsError::InvalidBody(bh)).is_empty());
+        assert!(!format!("{}", PhysicsError::InvalidCollider(ch)).is_empty());
+        assert!(!format!("{}", PhysicsError::InvalidJoint(jh)).is_empty());
+        assert!(format!("{}", PhysicsError::InvalidShape("bad")).contains("bad"));
+        assert!(format!("{}", PhysicsError::InvalidParameter("bad")).contains("bad"));
+    }
+}

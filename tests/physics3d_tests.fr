@@ -1,0 +1,941 @@
+//! Integration tests for the 3D physics engine (`physics::d3`).
+
+#![cfg(feature = "3d")]
+
+use math::{Quat, Vec3};
+use physics::{
+    BodyHandle, BodyType, CollisionEventKind, CollisionGroups, CombineRule, JointMotor, Material,
+    PhysicsError, QueryFilter,
+    d3::{
+        Aabb, CharacterController, Collider, Isometry, Joint, JointKind, MassProperties, RigidBody,
+        Shape, World,
+    },
+};
+
+const DT: f32 = 1.0 / 60.0;
+
+#[test]
+fn gravity_and_sphere_floor_collision() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(20.0, 1.0, 20.0).unwrap()),
+        )
+        .unwrap();
+
+    let sphere = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 3.0, 0.0)));
+    world
+        .add_collider(sphere, Collider::new(Shape::sphere(0.5).unwrap()))
+        .unwrap();
+
+    for _ in 0..180 {
+        world.step(DT);
+    }
+
+    let pos = world.body(sphere).unwrap().position();
+    assert!(
+        (pos.y - 0.5).abs() < 0.05,
+        "expected sphere resting near y=0.5, got {}",
+        pos.y
+    );
+}
+
+#[test]
+fn box_stack_3d_stability_and_sleeping() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(20.0, 1.0, 20.0).unwrap()),
+        )
+        .unwrap();
+
+    let mut boxes = Vec::new();
+    for i in 0..3 {
+        let y = 0.5 + (i as f32) * 1.02;
+        let b = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, y, 0.0)));
+        world
+            .add_collider(
+                b,
+                Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap())
+                    .with_material(Material::new(0.7, 0.0, 1.0)),
+            )
+            .unwrap();
+        boxes.push(b);
+    }
+
+    for _ in 0..240 {
+        world.step(DT);
+    }
+
+    for (i, &b) in boxes.iter().enumerate() {
+        let body = world.body(b).unwrap();
+        let expected_y = 0.5 + (i as f32) * 1.0;
+        assert!(
+            (body.position().y - expected_y).abs() < 0.1,
+            "3D box {} expected y={}, got {}",
+            i,
+            expected_y,
+            body.position().y
+        );
+        assert!(body.is_sleeping(), "3D box {} should have fallen asleep", i);
+    }
+}
+
+#[test]
+fn bounce_friction_groups_and_sensors_3d() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(30.0, 1.0, 30.0).unwrap()).with_material(
+                Material::new(0.6, 0.85, 1.0).with_restitution_combine(CombineRule::Max),
+            ),
+        )
+        .unwrap();
+
+    let bouncy = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 4.0, 0.0)));
+    world
+        .add_collider(
+            bouncy,
+            Collider::new(Shape::sphere(0.5).unwrap()).with_material(Material::new(0.2, 0.85, 1.0)),
+        )
+        .unwrap();
+
+    let sensor_body =
+        world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, 1.5, 0.0)));
+    let sensor_col = world
+        .add_collider(
+            sensor_body,
+            Collider::new(Shape::cuboid(2.0, 0.5, 2.0).unwrap()).with_sensor(true),
+        )
+        .unwrap();
+
+    // Disjoint group blocker that should NOT affect the ball
+    let ghost_wall =
+        world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, 2.5, 0.0)));
+    world
+        .add_collider(
+            ghost_wall,
+            Collider::new(Shape::cuboid(2.0, 0.2, 2.0).unwrap())
+                .with_groups(CollisionGroups::new(0b10, 0b10)),
+        )
+        .unwrap();
+    world
+        .collider_mut(world.body(bouncy).unwrap().colliders()[0])
+        .unwrap()
+        .set_groups(CollisionGroups::new(0b01, 0b01));
+
+    let mut bounced = false;
+    let mut hit_bottom = false;
+    let mut saw_sensor_start = false;
+    let mut saw_sensor_end = false;
+
+    for _ in 0..120 {
+        world.step(DT);
+        let b = world.body(bouncy).unwrap();
+        if b.position().y < 0.7 {
+            hit_bottom = true;
+        }
+        if hit_bottom && b.linear_velocity().y > 2.0 {
+            bounced = true;
+        }
+        for ev in world.events() {
+            if ev.sensor && (ev.collider_a == sensor_col || ev.collider_b == sensor_col) {
+                if ev.kind == CollisionEventKind::Started {
+                    saw_sensor_start = true;
+                } else if ev.kind == CollisionEventKind::Ended {
+                    saw_sensor_end = true;
+                }
+            }
+        }
+    }
+
+    assert!(bounced, "3D sphere should bounce upward");
+    assert!(saw_sensor_start && saw_sensor_end, "expected 3D sensor enter & exit events");
+}
+
+#[test]
+fn trimesh_convex_hull_capsule_and_compound_3d() {
+    let mut world = World::new();
+
+    // Static triangle mesh floor (two triangles forming a 20x20 quad at y = 0)
+    let mesh = Shape::triangle_mesh(
+        vec![
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let terrain = world.add_body(RigidBody::static_body());
+    let terrain_col = world.add_collider(terrain, Collider::new(mesh)).unwrap();
+
+    // Sphere on triangle mesh
+    let ball = world.add_body(RigidBody::dynamic().with_position(Vec3::new(-3.0, 2.0, 0.0)));
+    world
+        .add_collider(ball, Collider::new(Shape::sphere(0.5).unwrap()))
+        .unwrap();
+
+    // Convex hull (octahedron) on triangle mesh
+    let hull_shape = Shape::convex_hull(&[
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(-0.5, 0.0, 0.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(0.0, 0.0, 0.5),
+        Vec3::new(0.0, 0.0, -0.5),
+    ])
+    .unwrap();
+    let hull = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 2.0, 0.0)));
+    world.add_collider(hull, Collider::new(hull_shape)).unwrap();
+
+    // Capsule on triangle mesh
+    let cap = world.add_body(RigidBody::dynamic().with_position(Vec3::new(3.0, 2.0, 0.0)));
+    world
+        .add_collider(cap, Collider::new(Shape::capsule(0.5, 0.3).unwrap()))
+        .unwrap();
+
+    // Compound shape on triangle mesh
+    let comp_shape = Shape::compound(
+        vec![
+        (
+            Isometry::from_translation(Vec3::new(-0.4, 0.0, 0.0)),
+            Shape::sphere(0.3).unwrap(),
+        ),
+        (
+            Isometry::from_translation(Vec3::new(0.4, 0.0, 0.0)),
+            Shape::sphere(0.3).unwrap(),
+        ),
+    ],
+    )
+    .unwrap();
+    let comp = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 2.0, 3.0)));
+    world.add_collider(comp, Collider::new(comp_shape)).unwrap();
+
+    for _ in 0..120 {
+        world.step(DT);
+    }
+
+    assert!(world.body(ball).unwrap().position().y > 0.35);
+    assert!(world.body(hull).unwrap().position().y > 0.15);
+    assert!(world.body(cap).unwrap().position().y > 0.2);
+    assert!(world.body(comp).unwrap().position().y > 0.15);
+
+    // Raycast directly onto triangle mesh terrain
+    let hit = world
+        .ray_cast(
+            Vec3::new(5.0, 5.0, 5.0),
+            Vec3::NEG_Y,
+            10.0,
+            QueryFilter::all(),
+        )
+        .unwrap();
+    assert_eq!(hit.collider, terrain_col);
+    assert!((hit.toi - 5.0).abs() < 1e-3);
+}
+
+#[test]
+fn joints_3d_distance_spherical_revolute_fixed_prismatic_spring() {
+    // 1. Spherical (ball-socket) pendulum
+    let mut world = World::new();
+    let pivot = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, 5.0, 0.0)));
+    let bob = world.add_body(RigidBody::dynamic().with_position(Vec3::new(2.0, 5.0, 0.0)));
+    world
+        .add_collider(bob, Collider::new(Shape::sphere(0.3).unwrap()))
+        .unwrap();
+    world
+        .add_joint(Joint::spherical(
+            pivot,
+            bob,
+            Vec3::ZERO,
+            Vec3::new(-2.0, 0.0, 0.0),
+        ))
+        .unwrap();
+    for _ in 0..90 {
+        world.step(DT);
+    }
+    let anchor_world = world
+        .body(bob)
+        .unwrap()
+        .isometry()
+        .transform_point(Vec3::new(-2.0, 0.0, 0.0));
+    assert!((anchor_world - Vec3::new(0.0, 5.0, 0.0)).length() < 0.15);
+
+    // 2. Revolute hinge with motor around Y
+    let mut world = World::with_gravity(Vec3::ZERO);
+    let frame = world.add_body(RigidBody::static_body());
+    let rotor = world.add_body(RigidBody::dynamic());
+    world
+        .add_collider(rotor, Collider::new(Shape::cuboid(0.5, 0.2, 0.2).unwrap()))
+        .unwrap();
+    world
+        .add_joint(
+            Joint::revolute(frame, rotor, Vec3::ZERO, Vec3::ZERO, Vec3::Y, Vec3::Y)
+                .with_motor(JointMotor::new(3.0, 50.0)),
+        )
+        .unwrap();
+    for _ in 0..30 {
+        world.step(DT);
+    }
+    assert!((world.body(rotor).unwrap().angular_velocity().y - 3.0).abs() < 0.25);
+
+    // 3. Fixed joint
+    let mut world = World::new();
+    let post = world.add_body(RigidBody::static_body());
+    let arm = world.add_body(RigidBody::dynamic().with_position(Vec3::new(1.0, 0.0, 0.0)));
+    world
+        .add_collider(arm, Collider::new(Shape::cuboid(0.5, 0.2, 0.2).unwrap()))
+        .unwrap();
+    world
+        .add_joint(Joint::fixed(
+            post,
+            arm,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        ))
+        .unwrap();
+    for _ in 0..60 {
+        world.step(DT);
+    }
+    assert!((world.body(arm).unwrap().position() - Vec3::new(1.0, 0.0, 0.0)).length() < 0.12);
+
+    // 4. Prismatic slider with limits along X
+    let mut world = World::with_gravity(Vec3::new(10.0, -5.0, 3.0));
+    let rail = world.add_body(RigidBody::static_body());
+    let cart = world.add_body(RigidBody::dynamic());
+    world
+        .add_collider(cart, Collider::new(Shape::cuboid(0.3, 0.3, 0.3).unwrap()))
+        .unwrap();
+    world
+        .add_joint(
+            Joint::prismatic(rail, cart, Vec3::ZERO, Vec3::ZERO, Vec3::X).with_limits(-1.0, 2.0),
+        )
+        .unwrap();
+    for _ in 0..120 {
+        world.step(DT);
+    }
+    let p = world.body(cart).unwrap().position();
+    assert!(p.y.abs() < 0.1 && p.z.abs() < 0.1, "3D slider drifted: {:?}", p);
+    assert!(p.x <= 2.1, "3D slider exceeded limit: x={}", p.x);
+
+    // 5. Spring joint
+    let mut world = World::with_gravity(Vec3::ZERO);
+    let anchor = world.add_body(RigidBody::static_body());
+    let mass = world.add_body(RigidBody::dynamic().with_position(Vec3::new(5.0, 0.0, 0.0)));
+    world
+        .add_collider(mass, Collider::new(Shape::sphere(0.3).unwrap()))
+        .unwrap();
+    world
+        .add_joint(Joint::spring(
+            anchor,
+            mass,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            2.0,
+            40.0,
+            8.0,
+        ))
+        .unwrap();
+    for _ in 0..180 {
+        world.step(DT);
+    }
+    assert!((world.body(mass).unwrap().position().x - 2.0).abs() < 0.15);
+}
+
+#[test]
+fn ccd_3d_prevents_tunneling() {
+    let mut world = World::with_gravity(Vec3::ZERO);
+    let wall = world.add_body(RigidBody::static_body().with_position(Vec3::new(5.0, 0.0, 0.0)));
+    world
+        .add_collider(wall, Collider::new(Shape::cuboid(0.1, 5.0, 5.0).unwrap()))
+        .unwrap();
+
+    let bullet = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::ZERO)
+            .with_linear_velocity(Vec3::new(150.0, 0.0, 0.0))
+            .with_ccd(true),
+    );
+    world
+        .add_collider(
+            bullet,
+            Collider::new(Shape::sphere(0.2).unwrap()).with_material(Material::new(0.2, 0.5, 1.0)),
+        )
+        .unwrap();
+
+    for _ in 0..20 {
+        world.step(DT);
+    }
+    assert!(world.body(bullet).unwrap().position().x < 5.0);
+}
+
+#[test]
+fn spatial_queries_and_character_controller_3d() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -0.5, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(20.0, 0.5, 20.0).unwrap()),
+        )
+        .unwrap();
+
+    // Step platform of height 0.25 at x in [2.0, 6.0] meeting the wall
+    let step = world.add_body(RigidBody::static_body().with_position(Vec3::new(4.0, 0.125, 0.0)));
+    let step_col = world
+        .add_collider(step, Collider::new(Shape::cuboid(2.0, 0.125, 4.0).unwrap()))
+        .unwrap();
+
+    // Tall wall at x = 6.0
+    let wall = world.add_body(RigidBody::static_body().with_position(Vec3::new(6.5, 2.0, 0.0)));
+    world
+        .add_collider(wall, Collider::new(Shape::cuboid(0.5, 2.0, 4.0).unwrap()))
+        .unwrap();
+
+    // Spatial queries
+    let ray = world
+        .ray_cast(
+            Vec3::new(3.5, 5.0, 0.0),
+            Vec3::NEG_Y,
+            10.0,
+            QueryFilter::all(),
+        )
+        .unwrap();
+    assert_eq!(ray.collider, step_col);
+    assert!((ray.point.y - 0.25).abs() < 1e-3);
+
+    assert!(
+        world
+            .query_aabb(
+                Aabb::from_min_max(Vec3::new(3.0, 0.0, -1.0), Vec3::new(4.0, 0.3, 1.0)),
+                QueryFilter::all()
+            )
+            .contains(&step_col)
+    );
+    assert!(
+        world
+            .query_point(Vec3::new(3.5, 0.1, 0.0), QueryFilter::all())
+            .contains(&step_col)
+    );
+
+    // 3D character controller walks across the 0.25m step and stops at the wall
+    let controller = CharacterController::new().with_step_height(0.35);
+    let shape = Shape::capsule(0.4, 0.3).unwrap();
+    let mut pos = Vec3::new(0.0, 0.72, 0.0);
+    for _ in 0..60 {
+        let mv = world.move_character(
+            &controller,
+            &shape,
+            Isometry::from_translation(pos),
+            Vec3::new(0.15, -0.05, 0.0),
+            QueryFilter::all(),
+        );
+        pos += mv.translation;
+    }
+
+    assert!(pos.x > 4.0 && pos.x < 5.8, "unexpected 3D character x={}", pos.x);
+    assert!(pos.y > 0.9, "character should stand elevated on step, y={}", pos.y);
+}
+
+#[test]
+fn validation_errors_3d() {
+    assert!(matches!(Shape::sphere(0.0), Err(PhysicsError::InvalidShape(_))));
+    assert!(matches!(
+        Shape::convex_hull(&[Vec3::ZERO, Vec3::X, Vec3::Y]),
+        Err(PhysicsError::InvalidShape(_))
+    ));
+    assert!(matches!(
+        Shape::triangle_mesh(vec![Vec3::ZERO], vec![[0, 1, 2]]),
+        Err(PhysicsError::InvalidShape(_))
+    ));
+
+    let mut world = World::new();
+    assert!(matches!(
+        world.add_collider(BodyHandle::NULL, Collider::new(Shape::sphere(1.0).unwrap())),
+        Err(PhysicsError::InvalidBody(_))
+    ));
+}
+
+#[test]
+fn offset_collider_and_com_rotation_3d() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(20.0, 1.0, 20.0).unwrap()),
+        )
+        .unwrap();
+
+    let body = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 3.0, 0.0)));
+    let col = world
+        .add_collider(
+            body,
+            Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap())
+                .with_translation(Vec3::new(0.0, -1.0, 0.0)),
+        )
+        .unwrap();
+
+    for _ in 0..180 {
+        world.step(DT);
+    }
+    let col_y = world.collider_isometry(col).unwrap().translation.y;
+    assert!(
+        (col_y - 0.5).abs() < 0.06,
+        "offset 3D collider expected y=0.5, got {}",
+        col_y
+    );
+
+    // Pure spin in zero gravity must preserve world center of mass.
+    let mut space = World::with_gravity(Vec3::ZERO);
+    let spinner =
+        space.add_body(RigidBody::dynamic().with_angular_velocity(Vec3::new(0.0, 3.0, 1.0)));
+    space
+        .add_collider(
+            spinner,
+            Collider::new(Shape::sphere(0.5).unwrap()).with_translation(Vec3::new(2.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    let initial_com = space.body(spinner).unwrap().world_center_of_mass();
+    for _ in 0..60 {
+        space.step(DT);
+    }
+    let final_com = space.body(spinner).unwrap().world_center_of_mass();
+    assert!(
+        (final_com - initial_com).length() < 1e-3,
+        "3D COM drifted during pure spin: {:?} -> {:?}",
+        initial_com,
+        final_com
+    );
+}
+
+#[test]
+fn long_range_shape_cast_inelastic_ccd_sync_and_determinism_3d() {
+    // 1. Long-range 3D shape-cast (100m) must hit small target at x = 80.
+    let mut world = World::with_gravity(Vec3::ZERO);
+    let target = world.add_body(RigidBody::static_body().with_position(Vec3::new(80.0, 0.0, 0.0)));
+    let target_col = world
+        .add_collider(target, Collider::new(Shape::cuboid(0.2, 0.2, 0.2).unwrap()))
+        .unwrap();
+
+    let probe = Shape::sphere(0.15).unwrap();
+    let hit = world
+        .shape_cast(
+            &probe,
+            Isometry::IDENTITY,
+            Vec3::X,
+            100.0,
+            QueryFilter::all(),
+        )
+        .unwrap();
+    assert_eq!(hit.collider, target_col);
+    assert!((hit.toi - 79.65).abs() < 0.05, "unexpected 3D toi={}", hit.toi);
+
+    // 2. Teleport + sync_spatial_index immediately updates ray_cast results.
+    world
+        .body_mut(target)
+        .unwrap()
+        .set_position(Vec3::new(10.0, 5.0, 0.0));
+    world.sync_spatial_index();
+    let ray = world
+        .ray_cast(Vec3::new(10.0, 0.0, 0.0), Vec3::Y, 20.0, QueryFilter::all())
+        .unwrap();
+    assert_eq!(ray.collider, target_col);
+
+    // 3. Inelastic (restitution = 0) 200 m/s CCD sphere stops at thin wall.
+    let mut ccd_world = World::with_gravity(Vec3::ZERO);
+    let wall = ccd_world.add_body(RigidBody::static_body().with_position(Vec3::new(5.0, 0.0, 0.0)));
+    ccd_world
+        .add_collider(
+            wall,
+            Collider::new(Shape::cuboid(0.05, 5.0, 5.0).unwrap())
+                .with_material(Material::new(0.5, 0.0, 1.0)),
+        )
+        .unwrap();
+    let bullet = ccd_world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::ZERO)
+            .with_linear_velocity(Vec3::new(200.0, 0.0, 0.0))
+            .with_ccd(true),
+    );
+    ccd_world
+        .add_collider(
+            bullet,
+            Collider::new(Shape::sphere(0.15).unwrap()).with_material(Material::new(0.5, 0.0, 1.0)),
+        )
+        .unwrap();
+    for _ in 0..15 {
+        ccd_world.step(DT);
+    }
+    assert!(
+        ccd_world.body(bullet).unwrap().position().x < 5.0,
+        "inelastic 3D CCD bullet tunneled to x={}",
+        ccd_world.body(bullet).unwrap().position().x
+    );
+
+    // 4. Deterministic 3D simulation across two identical runs.
+    let run_pile = || {
+        let mut w = World::new();
+        let f = w.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+        w.add_collider(f, Collider::new(Shape::cuboid(20.0, 1.0, 20.0).unwrap()))
+            .unwrap();
+        let mut handles = Vec::new();
+        for i in 0..3 {
+            let b = w.add_body(RigidBody::dynamic().with_position(Vec3::new(
+                (i as f32) * 0.04,
+                0.55 + (i as f32) * 1.05,
+                0.0,
+            )));
+            w.add_collider(b, Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap()))
+                .unwrap();
+            handles.push(b);
+        }
+        for _ in 0..90 {
+            w.step(DT);
+        }
+        handles
+            .into_iter()
+            .map(|h| w.body(h).unwrap().position())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_pile(), run_pile());
+}
+
+#[test]
+fn forces_torques_impulses_damping_and_locks_3d() {
+    let mut world = World::with_gravity(Vec3::ZERO);
+
+    let custom_mp = MassProperties::new(2.0, Vec3::splat(4.0), Vec3::ZERO);
+    let b = world.add_body(
+        RigidBody::dynamic()
+            .with_isometry(Isometry::new(Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY))
+            .with_linear_damping(1.0)
+            .with_angular_damping(1.0)
+            .with_can_sleep(false)
+            .with_mass_properties(custom_mp)
+            .with_ccd(true)
+            .with_user_data(77),
+    );
+    let col = world
+        .add_collider(
+            b,
+            Collider::new(Shape::sphere(0.5).unwrap())
+                .with_local_isometry(Isometry::IDENTITY)
+                .with_rotation(Quat::IDENTITY)
+                .with_user_data(88),
+        )
+        .unwrap();
+
+    {
+        let body = world.body(b).unwrap();
+        assert_eq!(body.body_type(), BodyType::Dynamic);
+        assert!((body.inv_mass() - 0.5).abs() < 1e-6);
+        assert_eq!(body.mass_properties(), custom_mp);
+        assert!((body.world_inv_inertia().x_axis.x - 0.25).abs() < 1e-6);
+        assert!(body.is_ccd_enabled());
+        assert_eq!(body.user_data, 77);
+
+        let c = world.collider(col).unwrap();
+        assert_eq!(c.body(), b);
+        assert_eq!(c.local_isometry(), Isometry::IDENTITY);
+        assert_eq!(c.groups(), CollisionGroups::ALL);
+        assert!(!c.is_sensor());
+        assert_eq!(c.user_data, 88);
+    }
+
+    {
+        let c = world.collider_mut(col).unwrap();
+        c.set_material(Material::new(0.3, 0.4, 1.0));
+        assert!((c.material().friction - 0.3).abs() < 1e-6);
+        c.set_sensor(true);
+        assert!(c.is_sensor());
+        c.set_sensor(false);
+    }
+
+    {
+        let body = world.body_mut(b).unwrap();
+        body.apply_impulse(Vec3::new(4.0, 0.0, 0.0));
+        assert!((body.linear_velocity().x - 2.0).abs() < 1e-5);
+        body.apply_angular_impulse(Vec3::new(0.0, 4.0, 0.0));
+        assert!((body.angular_velocity().y - 1.0).abs() < 1e-5);
+        let vp = body.velocity_at_point(body.world_center_of_mass() + Vec3::X);
+        assert!((vp.z - (-1.0)).abs() < 1e-5);
+
+        body.apply_impulse_at_point(
+            Vec3::new(0.0, 2.0, 0.0),
+            body.world_center_of_mass() + Vec3::X,
+        );
+        body.apply_force(Vec3::new(2.0, 0.0, 0.0));
+        body.apply_force_at_point(
+            Vec3::new(0.0, 2.0, 0.0),
+            body.world_center_of_mass() + Vec3::X,
+        );
+        body.apply_torque(Vec3::new(0.0, 4.0, 0.0));
+    }
+
+    world.step(DT);
+    let v_before = world.body(b).unwrap().linear_velocity().length();
+    let w_before = world.body(b).unwrap().angular_velocity().length();
+    for _ in 0..60 {
+        world.step(DT);
+    }
+    assert!(world.body(b).unwrap().linear_velocity().length() < v_before * 0.6);
+    assert!(world.body(b).unwrap().angular_velocity().length() < w_before * 0.6);
+
+    // Per-axis and all-axis rotation locks
+    let locked = world.add_body(
+        RigidBody::dynamic()
+            .with_rotation(Quat::IDENTITY)
+            .with_lock_rotations(true, false, true)
+            .with_lock_all_rotations(true),
+    );
+    world
+        .add_collider(locked, Collider::new(Shape::cuboid(0.5, 0.5, 0.5).unwrap()))
+        .unwrap();
+    world
+        .body_mut(locked)
+        .unwrap()
+        .apply_torque(Vec3::new(50.0, 50.0, 50.0));
+    world.step(DT);
+    assert!(world.body(locked).unwrap().rotation().abs_diff_eq(Quat::IDENTITY, 1e-5));
+
+    let mut_b = world.body_mut(locked).unwrap();
+    mut_b.set_linear_velocity(Vec3::new(1.0, 0.0, 0.0));
+    mut_b.set_angular_velocity(Vec3::new(0.0, 1.0, 0.0));
+    mut_b.set_rotation(Quat::from_rotation_y(0.5));
+    mut_b.set_isometry(Isometry::from_translation(Vec3::new(3.0, 4.0, 5.0)));
+    mut_b.sleep();
+    assert!(mut_b.is_sleeping());
+    mut_b.wake_up();
+    assert!(!mut_b.is_sleeping());
+}
+
+#[test]
+fn joint_limits_motors_rope_and_world_lifecycle_3d() {
+    let mut world = World::new();
+    assert_eq!(world.gravity(), Vec3::new(0.0, -9.81, 0.0));
+
+    // Distance range (rope)
+    let anchor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, 5.0, 0.0)));
+    let weight = world.add_body(RigidBody::dynamic().with_position(Vec3::new(0.0, 4.5, 0.0)));
+    let weight_col = world
+        .add_collider(weight, Collider::new(Shape::sphere(0.2).unwrap()))
+        .unwrap();
+    let rope = world
+        .add_joint(
+            Joint::distance_range(anchor, weight, Vec3::ZERO, Vec3::ZERO, 0.0, 2.0)
+                .with_collide_connected(true)
+                .with_user_data(321),
+        )
+        .unwrap();
+
+    {
+        let j = world.joint(rope).unwrap();
+        assert_eq!(j.body_a(), anchor);
+        assert_eq!(j.body_b(), weight);
+        assert!(j.collide_connected());
+        assert!(j.is_enabled());
+        assert_eq!(j.user_data, 321);
+        assert!(matches!(j.kind(), JointKind::Distance { .. }));
+    }
+
+    for _ in 0..90 {
+        world.step(DT);
+    }
+    let wy = world.body(weight).unwrap().position().y;
+    assert!(wy >= 2.85 && wy <= 3.15, "3D rope weight y={}", wy);
+
+    world.joint_mut(rope).unwrap().set_enabled(false);
+    let _ = world.joint_mut(rope).unwrap().kind_mut();
+    assert!(!world.joint(rope).unwrap().is_enabled());
+    for _ in 0..30 {
+        world.step(DT);
+    }
+    assert!(world.body(weight).unwrap().position().y < 2.5);
+    assert!(world.remove_joint(rope).is_some());
+    assert!(world.remove_collider(weight_col).is_some());
+
+    // 3D Revolute with DIFFERENT local axes (Y on A, X on B) + limits
+    let mut w2 = World::with_gravity(Vec3::ZERO);
+    let base = w2.add_body(RigidBody::static_body());
+    let arm = w2.add_body(
+        RigidBody::dynamic()
+            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
+            .with_angular_velocity(Vec3::new(0.0, 8.0, 0.0)),
+    );
+    w2.add_collider(arm, Collider::new(Shape::cuboid(0.5, 0.1, 0.1).unwrap()))
+        .unwrap();
+    w2.add_joint(
+        Joint::revolute(base, arm, Vec3::ZERO, Vec3::ZERO, Vec3::Y, Vec3::X)
+            .with_limits(-0.5, 0.5)
+            .with_enabled(true),
+    )
+    .unwrap();
+    for _ in 0..60 {
+        w2.step(DT);
+    }
+    // Local X of arm should stay aligned with world Y (hinge axis)
+    let world_axis_b = w2.body(arm).unwrap().isometry().rotate_vec(Vec3::X);
+    assert!(world_axis_b.dot(Vec3::Y) > 0.9, "3D hinge drifted: {:?}", world_axis_b);
+
+    // 3D Prismatic motor
+    let mut w3 = World::with_gravity(Vec3::ZERO);
+    let rail = w3.add_body(RigidBody::static_body());
+    let cart = w3.add_body(RigidBody::dynamic());
+    w3.add_collider(cart, Collider::new(Shape::cuboid(0.3, 0.3, 0.3).unwrap()))
+        .unwrap();
+    w3.add_joint(
+        Joint::prismatic(rail, cart, Vec3::ZERO, Vec3::ZERO, Vec3::X)
+            .with_motor(JointMotor::new(5.0, 40.0)),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        w3.step(DT);
+    }
+    assert!((w3.body(cart).unwrap().linear_velocity().x - 5.0).abs() < 0.25);
+
+    // World config, gravity wake-up, iterators, drain_events
+    let mut cfg = *w3.config();
+    cfg.velocity_iterations = 6;
+    w3.set_config(cfg);
+    w3.config_mut().position_iterations = 4;
+    assert_eq!(w3.config().velocity_iterations, 6);
+    assert_eq!(w3.bodies().count(), 2);
+    assert_eq!(w3.colliders().count(), 1);
+    w3.body_mut(cart).unwrap().sleep();
+    w3.set_gravity(Vec3::new(0.0, -9.81, 0.0));
+    assert!(!w3.body(cart).unwrap().is_sleeping());
+    let _ = w3.drain_events();
+}
+
+#[test]
+fn capsule_vs_capsule_and_rotated_box_edge_edge_3d() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(20.0, 1.0, 20.0).unwrap()),
+        )
+        .unwrap();
+
+    // Two capsules colliding mid-air
+    let cap_a = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::new(-1.5, 2.0, 0.0))
+            .with_linear_velocity(Vec3::new(4.0, 0.0, 0.0))
+            .with_gravity_scale(0.0),
+    );
+    world
+        .add_collider(cap_a, Collider::new(Shape::capsule(0.5, 0.3).unwrap()))
+        .unwrap();
+    let cap_b = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::new(1.5, 2.0, 0.0))
+            .with_linear_velocity(Vec3::new(-4.0, 0.0, 0.0))
+            .with_gravity_scale(0.0),
+    );
+    world
+        .add_collider(cap_b, Collider::new(Shape::capsule(0.5, 0.3).unwrap()))
+        .unwrap();
+
+    // Rotated cube dropping edge-first onto a 45-degree rotated static beam (tests SAT edge-edge)
+    let beam = world.add_body(
+        RigidBody::static_body()
+            .with_position(Vec3::new(0.0, 0.5, 5.0))
+            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_4)),
+    );
+    world
+        .add_collider(beam, Collider::new(Shape::cuboid(2.0, 0.3, 0.3).unwrap()))
+        .unwrap();
+    let tilted = world.add_body(
+        RigidBody::dynamic()
+            .with_position(Vec3::new(0.0, 2.2, 5.0))
+            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
+    );
+    world
+        .add_collider(tilted, Collider::new(Shape::cuboid(0.4, 0.4, 0.4).unwrap()))
+        .unwrap();
+
+    for _ in 0..60 {
+        world.step(DT);
+    }
+    // Capsules bounced apart rather than passing through
+    assert!(world.body(cap_a).unwrap().position().x < world.body(cap_b).unwrap().position().x);
+    // Tilted cube interacted cleanly with the rotated beam without NaN
+    assert!(world.body(tilted).unwrap().position().y.is_finite());
+}
+
+#[test]
+fn character_controller_slopes_ceiling_and_ground_snap_3d() {
+    let mut world = World::new();
+    let floor = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, -0.5, 0.0)));
+    world
+        .add_collider(
+            floor,
+            Collider::new(Shape::cuboid(10.0, 0.5, 10.0).unwrap()),
+        )
+        .unwrap();
+    let ceil = world.add_body(RigidBody::static_body().with_position(Vec3::new(0.0, 2.5, 0.0)));
+    world
+        .add_collider(ceil, Collider::new(Shape::cuboid(10.0, 0.5, 10.0).unwrap()))
+        .unwrap();
+    let steep = world.add_body(
+        RigidBody::static_body()
+            .with_position(Vec3::new(3.0, 0.6, 0.0))
+            .with_rotation(Quat::from_rotation_z(65.0f32.to_radians())),
+    );
+    world
+        .add_collider(steep, Collider::new(Shape::cuboid(2.0, 0.1, 4.0).unwrap()))
+        .unwrap();
+
+    let ctrl = CharacterController::new()
+        .with_up(Vec3::Y)
+        .with_skin_width(0.01)
+        .with_max_slope_climb_angle(45.0f32.to_radians())
+        .with_min_slope_slide_angle(50.0f32.to_radians())
+        .with_step_height(0.0)
+        .with_snap_to_ground(0.25);
+
+    let shape = Shape::sphere(0.4).unwrap();
+
+    let jump = ctrl.move_shape(
+        &world,
+        &shape,
+        Isometry::from_translation(Vec3::new(0.0, 1.4, 0.0)),
+        Vec3::new(0.0, 1.0, 0.0),
+        QueryFilter::all(),
+    );
+    assert!(jump.hit_ceiling, "expected 3D ceiling hit");
+
+    let into_steep = ctrl.move_shape(
+        &world,
+        &shape,
+        Isometry::from_translation(Vec3::new(2.0, 0.5, 0.0)),
+        Vec3::new(1.5, 0.0, 0.0),
+        QueryFilter::all(),
+    );
+    assert!(into_steep.sliding_down_slope, "expected 3D steep slope slide flag");
+
+    let ledge = world.add_body(RigidBody::static_body().with_position(Vec3::new(-4.0, 0.05, 0.0)));
+    world
+        .add_collider(ledge, Collider::new(Shape::cuboid(1.0, 0.05, 4.0).unwrap()))
+        .unwrap();
+    let snapped = ctrl.move_shape(
+        &world,
+        &shape,
+        Isometry::from_translation(Vec3::new(-3.1, 0.51, 0.0)),
+        Vec3::new(0.6, 0.0, 0.0),
+        QueryFilter::all(),
+    );
+    assert!(snapped.grounded, "expected 3D ground snap");
+    assert!(snapped.translation.y < -0.05);
+}

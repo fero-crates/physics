@@ -1,0 +1,1003 @@
+//! 2D sequential-impulse (PGS) contact and joint constraint solver.
+
+use math::Vec2;
+use slotmap::SlotMap;
+
+use crate::{
+    BodyHandle, ColliderHandle, SolverConfig,
+    d2::{
+        body::RigidBody,
+        joint::{Joint, JointKind},
+        narrowphase::ContactManifold,
+        transform::Isometry,
+    },
+};
+
+#[derive(Clone, Debug)]
+struct SolverContactPoint {
+    r_a: Vec2,
+    r_b: Vec2,
+    normal_mass: f32,
+    tangent_mass: f32,
+    velocity_bias: f32,
+    normal_impulse: f32,
+    tangent_impulse: f32,
+    penetration: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveContact {
+    pub(crate) pair: (ColliderHandle, ColliderHandle),
+    pub(crate) body_a: BodyHandle,
+    pub(crate) body_b: BodyHandle,
+    pub(crate) local_iso_a: Isometry,
+    pub(crate) local_iso_b: Isometry,
+    pub(crate) normal: Vec2,
+    pub(crate) tangent: Vec2,
+    pub(crate) friction: f32,
+    points: Vec<SolverContactPoint>,
+}
+
+/// Input bundle for preparing one active contact manifold.
+pub(crate) struct ContactInput<'a> {
+    pub(crate) manifold: &'a ContactManifold,
+    pub(crate) body_a: BodyHandle,
+    pub(crate) body_b: BodyHandle,
+    pub(crate) local_iso_a: Isometry,
+    pub(crate) local_iso_b: Isometry,
+    pub(crate) friction: f32,
+    pub(crate) restitution: f32,
+    pub(crate) pair: (ColliderHandle, ColliderHandle),
+}
+
+/// Prepares solver contact constraints and applies warm-starting impulses.
+pub(crate) fn prepare_contacts(
+    manifolds: &[ContactInput<'_>],
+    bodies: &mut SlotMap<RigidBody>,
+    config: &SolverConfig,
+) -> Vec<ActiveContact> {
+    let mut prepared = Vec::with_capacity(manifolds.len());
+
+    for input in manifolds {
+        let manifold = input.manifold;
+        let body_a = input.body_a;
+        let body_b = input.body_b;
+        let friction = input.friction;
+        let restitution = input.restitution;
+        let pair = input.pair;
+        let Some(ba) = bodies.get(body_a.key()) else {
+            continue;
+        };
+        let Some(bb) = bodies.get(body_b.key()) else {
+            continue;
+        };
+        let inv_ma = ba.inv_mass();
+        let inv_mb = bb.inv_mass();
+        let inv_ia = ba.inv_inertia();
+        let inv_ib = bb.inv_inertia();
+        if inv_ma + inv_mb + inv_ia + inv_ib == 0.0 {
+            continue;
+        }
+
+        let normal = manifold.normal;
+        let tangent = normal.perp();
+        let com_a = ba.world_center_of_mass();
+        let com_b = bb.world_center_of_mass();
+        let va = ba.linear_velocity;
+        let wa = ba.angular_velocity;
+        let vb = bb.linear_velocity;
+        let wb = bb.angular_velocity;
+
+        let mut pts = Vec::with_capacity(manifold.points.len());
+        for cp in &manifold.points {
+            let contact_pt = (cp.world_a + cp.world_b) * 0.5;
+            let r_a = contact_pt - com_a;
+            let r_b = contact_pt - com_b;
+
+            let rn_a = r_a.perp_dot(normal);
+            let rn_b = r_b.perp_dot(normal);
+            let k_normal = inv_ma + inv_mb + inv_ia * rn_a * rn_a + inv_ib * rn_b * rn_b;
+            let normal_mass = if k_normal > 1e-10 {
+                1.0 / k_normal
+            } else {
+                0.0
+            };
+
+            let rt_a = r_a.perp_dot(tangent);
+            let rt_b = r_b.perp_dot(tangent);
+            let k_tangent = inv_ma + inv_mb + inv_ia * rt_a * rt_a + inv_ib * rt_b * rt_b;
+            let tangent_mass = if k_tangent > 1e-10 {
+                1.0 / k_tangent
+            } else {
+                0.0
+            };
+
+            let vel_a = va + Vec2::new(-wa * r_a.y, wa * r_a.x);
+            let vel_b = vb + Vec2::new(-wb * r_b.y, wb * r_b.x);
+            let vn = (vel_b - vel_a).dot(normal);
+
+            let mut bias = 0.0f32;
+            if vn < -config.restitution_threshold {
+                bias = -restitution * vn;
+            }
+
+            let (n_imp, t_imp) = if config.warm_starting {
+                (cp.normal_impulse, cp.tangent_impulse)
+            } else {
+                (0.0, 0.0)
+            };
+
+            pts.push(SolverContactPoint {
+                r_a,
+                r_b,
+                normal_mass,
+                tangent_mass,
+                velocity_bias: bias,
+                normal_impulse: n_imp,
+                tangent_impulse: t_imp,
+                penetration: cp.penetration,
+            });
+        }
+
+        // Apply warm-starting impulses immediately.
+        if config.warm_starting {
+            for pt in &pts {
+                let p = normal * pt.normal_impulse + tangent * pt.tangent_impulse;
+                apply_impulse_pair(bodies, body_a, body_b, pt.r_a, pt.r_b, p);
+            }
+        }
+
+        prepared.push(ActiveContact {
+            pair,
+            body_a,
+            body_b,
+            local_iso_a: input.local_iso_a,
+            local_iso_b: input.local_iso_b,
+            normal,
+            tangent,
+            friction,
+            points: pts,
+        });
+    }
+
+    prepared
+}
+
+/// Runs one velocity iteration over all contacts.
+pub(crate) fn solve_contacts_velocity(
+    contacts: &mut [ActiveContact],
+    bodies: &mut SlotMap<RigidBody>,
+) {
+    for c in contacts.iter_mut() {
+        let normal = c.normal;
+        let tangent = c.tangent;
+        let friction = c.friction;
+
+        for pt in c.points.iter_mut() {
+            let (va, wa, vb, wb) = match (bodies.get(c.body_a.key()), bodies.get(c.body_b.key())) {
+                (Some(a), Some(b)) => (
+                    a.linear_velocity,
+                    a.angular_velocity,
+                    b.linear_velocity,
+                    b.angular_velocity,
+                ),
+                _ => continue,
+            };
+
+            // Solve tangential friction first (Box2D order improves stacking stability).
+            let vel_a = va + Vec2::new(-wa * pt.r_a.y, wa * pt.r_a.x);
+            let vel_b = vb + Vec2::new(-wb * pt.r_b.y, wb * pt.r_b.x);
+            let vt = (vel_b - vel_a).dot(tangent);
+            let mut lambda_t = -vt * pt.tangent_mass;
+            let max_friction = friction * pt.normal_impulse;
+            let new_t = (pt.tangent_impulse + lambda_t).clamp(-max_friction, max_friction);
+            lambda_t = new_t - pt.tangent_impulse;
+            pt.tangent_impulse = new_t;
+            apply_impulse_pair(
+                bodies,
+                c.body_a,
+                c.body_b,
+                pt.r_a,
+                pt.r_b,
+                tangent * lambda_t,
+            );
+
+            // Re-read velocities and solve normal non-penetration impulse.
+            let (va, wa, vb, wb) = match (bodies.get(c.body_a.key()), bodies.get(c.body_b.key())) {
+                (Some(a), Some(b)) => (
+                    a.linear_velocity,
+                    a.angular_velocity,
+                    b.linear_velocity,
+                    b.angular_velocity,
+                ),
+                _ => continue,
+            };
+            let vel_a = va + Vec2::new(-wa * pt.r_a.y, wa * pt.r_a.x);
+            let vel_b = vb + Vec2::new(-wb * pt.r_b.y, wb * pt.r_b.x);
+            let vn = (vel_b - vel_a).dot(normal);
+            let mut lambda_n = -(vn - pt.velocity_bias) * pt.normal_mass;
+            let new_n = (pt.normal_impulse + lambda_n).max(0.0);
+            lambda_n = new_n - pt.normal_impulse;
+            pt.normal_impulse = new_n;
+            apply_impulse_pair(
+                bodies,
+                c.body_a,
+                c.body_b,
+                pt.r_a,
+                pt.r_b,
+                normal * lambda_n,
+            );
+        }
+    }
+}
+
+/// Copies solved impulses back into the persistent manifold cache for next-step warm-starting.
+pub(crate) fn store_contact_impulses(
+    contacts: &[ActiveContact],
+    manifolds: &mut std::collections::HashMap<(ColliderHandle, ColliderHandle), ContactManifold>,
+) {
+    for c in contacts {
+        if let Some(m) = manifolds.get_mut(&c.pair) {
+            for (dst, src) in m.points.iter_mut().zip(c.points.iter()) {
+                dst.normal_impulse = src.normal_impulse;
+                dst.tangent_impulse = src.tangent_impulse;
+            }
+        }
+    }
+}
+
+/// Runs one positional correction iteration (NGS) over all contacts.
+pub(crate) fn solve_contacts_position(
+    contacts: &[ActiveContact],
+    manifolds: &std::collections::HashMap<(ColliderHandle, ColliderHandle), ContactManifold>,
+    bodies: &mut SlotMap<RigidBody>,
+    config: &SolverConfig,
+) {
+    for c in contacts {
+        let Some(m) = manifolds.get(&c.pair) else {
+            continue;
+        };
+        let (iso_a, iso_b, inv_ma, inv_mb, inv_ia, inv_ib, com_a, com_b) =
+            match (bodies.get(c.body_a.key()), bodies.get(c.body_b.key())) {
+                (Some(a), Some(b)) => (
+                    a.isometry(),
+                    b.isometry(),
+                    a.inv_mass(),
+                    b.inv_mass(),
+                    a.inv_inertia(),
+                    b.inv_inertia(),
+                    a.world_center_of_mass(),
+                    b.world_center_of_mass(),
+                ),
+                _ => continue,
+            };
+        if inv_ma + inv_mb + inv_ia + inv_ib == 0.0 {
+            continue;
+        }
+        let normal = c.normal;
+        let col_iso_a = iso_a.mul(c.local_iso_a);
+        let col_iso_b = iso_b.mul(c.local_iso_b);
+        for cp in &m.points {
+            let wa = col_iso_a.transform_point(cp.local_a);
+            let wb = col_iso_b.transform_point(cp.local_b);
+            let depth = (wa - wb).dot(normal);
+            if depth <= config.slop {
+                continue;
+            }
+            let corr =
+                (config.baumgarte * (depth - config.slop)).min(config.max_position_correction);
+            let mid = (wa + wb) * 0.5;
+            let ra = mid - com_a;
+            let rb = mid - com_b;
+            let rn_a = ra.perp_dot(normal);
+            let rn_b = rb.perp_dot(normal);
+            let k = inv_ma + inv_mb + inv_ia * rn_a * rn_a + inv_ib * rn_b * rn_b;
+            if k <= 1e-10 {
+                continue;
+            }
+            let imp = normal * (corr / k);
+            apply_position_impulse_pair(bodies, c.body_a, c.body_b, ra, rb, imp);
+        }
+    }
+}
+
+/// Applies spring forces (once per step before velocity iterations).
+pub(crate) fn apply_spring_joints(
+    joints: &SlotMap<Joint>,
+    bodies: &mut SlotMap<RigidBody>,
+    dt: f32,
+) {
+    for (_, joint) in joints.iter() {
+        if !joint.enabled {
+            continue;
+        }
+        let JointKind::Spring {
+            local_anchor_a,
+            local_anchor_b,
+            rest_length,
+            stiffness,
+            damping,
+        } = joint.kind
+        else {
+            continue;
+        };
+
+        let (wa, wb, ra, rb, va, vb) = match (
+            bodies.get(joint.body_a.key()),
+            bodies.get(joint.body_b.key()),
+        ) {
+            (Some(a), Some(b)) => {
+                if a.inv_mass() + b.inv_mass() + a.inv_inertia() + b.inv_inertia() == 0.0 {
+                    continue;
+                }
+                let wa = a.isometry().transform_point(local_anchor_a);
+                let wb = b.isometry().transform_point(local_anchor_b);
+                let ra = wa - a.world_center_of_mass();
+                let rb = wb - b.world_center_of_mass();
+                let va = a.velocity_at_point(wa);
+                let vb = b.velocity_at_point(wb);
+                (wa, wb, ra, rb, va, vb)
+            }
+            _ => continue,
+        };
+
+        let delta = wb - wa;
+        let len = delta.length();
+        if len < 1e-6 {
+            continue;
+        }
+        let dir = delta / len;
+        let stretch = len - rest_length;
+        let rel_v = (vb - va).dot(dir);
+        let force_mag = -(stiffness * stretch + damping * rel_v);
+        let impulse = dir * (force_mag * dt);
+        apply_impulse_pair(bodies, joint.body_a, joint.body_b, ra, rb, impulse);
+    }
+}
+
+/// Runs one velocity iteration over all rigid joint constraints.
+pub(crate) fn solve_joints_velocity(
+    joints: &SlotMap<Joint>,
+    bodies: &mut SlotMap<RigidBody>,
+    dt: f32,
+) {
+    let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+    let baumgarte = 0.2f32;
+
+    for (_, joint) in joints.iter() {
+        if !joint.enabled {
+            continue;
+        }
+        let (iso_a, iso_b, inv_ma, inv_mb, inv_ia, inv_ib, com_a, com_b) = match (
+            bodies.get(joint.body_a.key()),
+            bodies.get(joint.body_b.key()),
+        ) {
+            (Some(a), Some(b)) => (
+                a.isometry(),
+                b.isometry(),
+                a.inv_mass(),
+                b.inv_mass(),
+                a.inv_inertia(),
+                b.inv_inertia(),
+                a.world_center_of_mass(),
+                b.world_center_of_mass(),
+            ),
+            _ => continue,
+        };
+        if inv_ma + inv_mb + inv_ia + inv_ib == 0.0 {
+            continue;
+        }
+
+        match joint.kind {
+            JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                min_length,
+                max_length,
+            } => {
+                let wa = iso_a.transform_point(local_anchor_a);
+                let wb = iso_b.transform_point(local_anchor_b);
+                let delta = wb - wa;
+                let len = delta.length();
+                if len < 1e-6 {
+                    continue;
+                }
+                let dir = delta / len;
+                let (c_err, only_pull, only_push) = match (min_length, max_length) {
+                    (Some(min_l), Some(max_l)) => {
+                        if len < min_l {
+                            (len - min_l, false, true)
+                        } else if len > max_l {
+                            (len - max_l, true, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    (Some(min_l), None) => {
+                        if len < min_l {
+                            (len - min_l, false, true)
+                        } else {
+                            continue;
+                        }
+                    }
+                    (None, Some(max_l)) => {
+                        if len > max_l {
+                            (len - max_l, true, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                    (None, None) => (len - rest_length, false, false),
+                };
+
+                let ra = wa - com_a;
+                let rb = wb - com_b;
+                let (va, vb) = (
+                    bodies[joint.body_a.key()].velocity_at_point(wa),
+                    bodies[joint.body_b.key()].velocity_at_point(wb),
+                );
+                let c_dot = (vb - va).dot(dir);
+                let rna = ra.perp_dot(dir);
+                let rnb = rb.perp_dot(dir);
+                let k = inv_ma + inv_mb + inv_ia * rna * rna + inv_ib * rnb * rnb;
+                if k <= 1e-10 {
+                    continue;
+                }
+                let mut lambda = -(c_dot + baumgarte * inv_dt * c_err) / k;
+                if only_pull {
+                    lambda = lambda.min(0.0);
+                } else if only_push {
+                    lambda = lambda.max(0.0);
+                }
+                apply_impulse_pair(bodies, joint.body_a, joint.body_b, ra, rb, dir * lambda);
+            }
+            JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+                limits,
+                motor,
+            } => {
+                solve_point_to_point_velocity(
+                    bodies,
+                    joint.body_a,
+                    joint.body_b,
+                    local_anchor_a,
+                    local_anchor_b,
+                    baumgarte * inv_dt,
+                );
+                if let Some(m) = motor {
+                    let wa = bodies[joint.body_a.key()].angular_velocity;
+                    let wb = bodies[joint.body_b.key()].angular_velocity;
+                    let k_ang = inv_ia + inv_ib;
+                    if k_ang > 1e-10 {
+                        let lambda = ((m.target_velocity - (wb - wa)) / k_ang)
+                            .clamp(-m.max_impulse, m.max_impulse);
+                        apply_angular_impulse_pair(bodies, joint.body_a, joint.body_b, lambda);
+                    }
+                }
+                if let Some((min_a, max_a)) = limits {
+                    let rel_angle = wrap_angle(iso_b.rotation - iso_a.rotation - reference_angle);
+                    let wa = bodies[joint.body_a.key()].angular_velocity;
+                    let wb = bodies[joint.body_b.key()].angular_velocity;
+                    let k_ang = inv_ia + inv_ib;
+                    if k_ang > 1e-10 {
+                        if rel_angle < min_a {
+                            let err = rel_angle - min_a;
+                            let lambda = (-(wb - wa) - baumgarte * inv_dt * err) / k_ang;
+                            if lambda > 0.0 {
+                                apply_angular_impulse_pair(
+                                    bodies,
+                                    joint.body_a,
+                                    joint.body_b,
+                                    lambda,
+                                );
+                            }
+                        } else if rel_angle > max_a {
+                            let err = rel_angle - max_a;
+                            let lambda = (-(wb - wa) - baumgarte * inv_dt * err) / k_ang;
+                            if lambda < 0.0 {
+                                apply_angular_impulse_pair(
+                                    bodies,
+                                    joint.body_a,
+                                    joint.body_b,
+                                    lambda,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            JointKind::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            } => {
+                solve_point_to_point_velocity(
+                    bodies,
+                    joint.body_a,
+                    joint.body_b,
+                    local_anchor_a,
+                    local_anchor_b,
+                    baumgarte * inv_dt,
+                );
+                let wa = bodies[joint.body_a.key()].angular_velocity;
+                let wb = bodies[joint.body_b.key()].angular_velocity;
+                let k_ang = inv_ia + inv_ib;
+                if k_ang > 1e-10 {
+                    let err = wrap_angle(iso_b.rotation - iso_a.rotation - reference_angle);
+                    let lambda = (-(wb - wa) - baumgarte * inv_dt * err) / k_ang;
+                    apply_angular_impulse_pair(bodies, joint.body_a, joint.body_b, lambda);
+                }
+            }
+            JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                limits,
+                motor,
+            } => {
+                let wa_pt = iso_a.transform_point(local_anchor_a);
+                let wb_pt = iso_b.transform_point(local_anchor_b);
+                let axis = iso_a.rotate_vec(local_axis_a).normalize_or_zero();
+                let perp = axis.perp();
+                let delta = wb_pt - wa_pt;
+                let ra = wa_pt - com_a;
+                let rb = wb_pt - com_b;
+
+                // Constrain perpendicular drift.
+                let (va, vb) = (
+                    bodies[joint.body_a.key()].velocity_at_point(wa_pt),
+                    bodies[joint.body_b.key()].velocity_at_point(wb_pt),
+                );
+                let perp_err = delta.dot(perp);
+                let perp_dot = (vb - va).dot(perp);
+                let rpa = ra.perp_dot(perp);
+                let rpb = rb.perp_dot(perp);
+                let k_perp = inv_ma + inv_mb + inv_ia * rpa * rpa + inv_ib * rpb * rpb;
+                if k_perp > 1e-10 {
+                    let lambda = -(perp_dot + baumgarte * inv_dt * perp_err) / k_perp;
+                    apply_impulse_pair(bodies, joint.body_a, joint.body_b, ra, rb, perp * lambda);
+                }
+
+                // Lock relative rotation.
+                let k_ang = inv_ia + inv_ib;
+                if k_ang > 1e-10 {
+                    let wa = bodies[joint.body_a.key()].angular_velocity;
+                    let wb = bodies[joint.body_b.key()].angular_velocity;
+                    let ang_err = wrap_angle(iso_b.rotation - iso_a.rotation - reference_angle);
+                    let lambda = (-(wb - wa) - baumgarte * inv_dt * ang_err) / k_ang;
+                    apply_angular_impulse_pair(bodies, joint.body_a, joint.body_b, lambda);
+                }
+
+                // Axis motor & travel limits.
+                let raa = ra.perp_dot(axis);
+                let rab = rb.perp_dot(axis);
+                let k_axis = inv_ma + inv_mb + inv_ia * raa * raa + inv_ib * rab * rab;
+                if k_axis > 1e-10 {
+                    if let Some(m) = motor {
+                        let va = bodies[joint.body_a.key()].velocity_at_point(wa_pt);
+                        let vb = bodies[joint.body_b.key()].velocity_at_point(wb_pt);
+                        let v_axis = (vb - va).dot(axis);
+                        let lambda = ((m.target_velocity - v_axis) / k_axis)
+                            .clamp(-m.max_impulse, m.max_impulse);
+                        apply_impulse_pair(
+                            bodies,
+                            joint.body_a,
+                            joint.body_b,
+                            ra,
+                            rb,
+                            axis * lambda,
+                        );
+                    }
+                    if let Some((min_t, max_t)) = limits {
+                        let trans = delta.dot(axis);
+                        let va = bodies[joint.body_a.key()].velocity_at_point(wa_pt);
+                        let vb = bodies[joint.body_b.key()].velocity_at_point(wb_pt);
+                        let v_axis = (vb - va).dot(axis);
+                        if trans < min_t {
+                            let lambda = -(v_axis + baumgarte * inv_dt * (trans - min_t)) / k_axis;
+                            if lambda > 0.0 {
+                                apply_impulse_pair(
+                                    bodies,
+                                    joint.body_a,
+                                    joint.body_b,
+                                    ra,
+                                    rb,
+                                    axis * lambda,
+                                );
+                            }
+                        } else if trans > max_t {
+                            let lambda = -(v_axis + baumgarte * inv_dt * (trans - max_t)) / k_axis;
+                            if lambda < 0.0 {
+                                apply_impulse_pair(
+                                    bodies,
+                                    joint.body_a,
+                                    joint.body_b,
+                                    ra,
+                                    rb,
+                                    axis * lambda,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            JointKind::Spring { .. } => {}
+        }
+    }
+}
+
+/// Runs one positional correction iteration over all rigid joint constraints.
+pub(crate) fn solve_joints_position(joints: &SlotMap<Joint>, bodies: &mut SlotMap<RigidBody>) {
+    for (_, joint) in joints.iter() {
+        if !joint.enabled {
+            continue;
+        }
+        let (iso_a, iso_b, inv_ma, inv_mb, inv_ia, inv_ib, com_a, com_b) = match (
+            bodies.get(joint.body_a.key()),
+            bodies.get(joint.body_b.key()),
+        ) {
+            (Some(a), Some(b)) => (
+                a.isometry(),
+                b.isometry(),
+                a.inv_mass(),
+                b.inv_mass(),
+                a.inv_inertia(),
+                b.inv_inertia(),
+                a.world_center_of_mass(),
+                b.world_center_of_mass(),
+            ),
+            _ => continue,
+        };
+        if inv_ma + inv_mb + inv_ia + inv_ib == 0.0 {
+            continue;
+        }
+
+        match joint.kind {
+            JointKind::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                rest_length,
+                min_length,
+                max_length,
+            } => {
+                let wa = iso_a.transform_point(local_anchor_a);
+                let wb = iso_b.transform_point(local_anchor_b);
+                let delta = wb - wa;
+                let len = delta.length();
+                if len < 1e-6 {
+                    continue;
+                }
+                let err = match (min_length, max_length) {
+                    (Some(lo), Some(hi)) => {
+                        if len < lo {
+                            len - lo
+                        } else if len > hi {
+                            len - hi
+                        } else {
+                            continue;
+                        }
+                    }
+                    (Some(lo), None) if len < lo => len - lo,
+                    (None, Some(hi)) if len > hi => len - hi,
+                    (None, None) => len - rest_length,
+                    _ => continue,
+                };
+                let dir = delta / len;
+                let ra = wa - com_a;
+                let rb = wb - com_b;
+                let rna = ra.perp_dot(dir);
+                let rnb = rb.perp_dot(dir);
+                let k = inv_ma + inv_mb + inv_ia * rna * rna + inv_ib * rnb * rnb;
+                if k <= 1e-10 {
+                    continue;
+                }
+                let corr = (-0.5 * err).clamp(-0.2, 0.2);
+                apply_position_impulse_pair(
+                    bodies,
+                    joint.body_a,
+                    joint.body_b,
+                    ra,
+                    rb,
+                    dir * (corr / k),
+                );
+            }
+            JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                ..
+            } => {
+                solve_point_to_point_position(
+                    bodies,
+                    joint.body_a,
+                    joint.body_b,
+                    local_anchor_a,
+                    local_anchor_b,
+                );
+            }
+            JointKind::Fixed {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            } => {
+                solve_point_to_point_position(
+                    bodies,
+                    joint.body_a,
+                    joint.body_b,
+                    local_anchor_a,
+                    local_anchor_b,
+                );
+                let k_ang = inv_ia + inv_ib;
+                if k_ang > 1e-10 {
+                    let err = wrap_angle(iso_b.rotation - iso_a.rotation - reference_angle);
+                    let d_ang = (-0.5 * err) / k_ang;
+                    if let Some(a) = bodies.get_mut(joint.body_a.key()) {
+                        if a.body_type.is_dynamic() {
+                            a.rotate_around_com(-d_ang * inv_ia);
+                        }
+                    }
+                    if let Some(b) = bodies.get_mut(joint.body_b.key()) {
+                        if b.body_type.is_dynamic() {
+                            b.rotate_around_com(d_ang * inv_ib);
+                        }
+                    }
+                }
+            }
+            JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                limits,
+                ..
+            } => {
+                let wa = iso_a.transform_point(local_anchor_a);
+                let wb = iso_b.transform_point(local_anchor_b);
+                let axis = iso_a.rotate_vec(local_axis_a).normalize_or_zero();
+                let perp = axis.perp();
+                let delta = wb - wa;
+                let ra = wa - com_a;
+                let rb = wb - com_b;
+                let perp_err = delta.dot(perp);
+                let rpa = ra.perp_dot(perp);
+                let rpb = rb.perp_dot(perp);
+                let k_perp = inv_ma + inv_mb + inv_ia * rpa * rpa + inv_ib * rpb * rpb;
+                if k_perp > 1e-10 {
+                    let corr = (-0.5 * perp_err).clamp(-0.2, 0.2);
+                    apply_position_impulse_pair(
+                        bodies,
+                        joint.body_a,
+                        joint.body_b,
+                        ra,
+                        rb,
+                        perp * (corr / k_perp),
+                    );
+                }
+                if let Some((min_t, max_t)) = limits {
+                    let trans = delta.dot(axis);
+                    let err = if trans < min_t {
+                        trans - min_t
+                    } else if trans > max_t {
+                        trans - max_t
+                    } else {
+                        0.0
+                    };
+                    if err != 0.0 {
+                        let raa = ra.perp_dot(axis);
+                        let rab = rb.perp_dot(axis);
+                        let k_axis = inv_ma + inv_mb + inv_ia * raa * raa + inv_ib * rab * rab;
+                        if k_axis > 1e-10 {
+                            let corr = (-0.5 * err).clamp(-0.2, 0.2);
+                            apply_position_impulse_pair(
+                                bodies,
+                                joint.body_a,
+                                joint.body_b,
+                                ra,
+                                rb,
+                                axis * (corr / k_axis),
+                            );
+                        }
+                    }
+                }
+                let k_ang = inv_ia + inv_ib;
+                if k_ang > 1e-10 {
+                    let err = wrap_angle(iso_b.rotation - iso_a.rotation - reference_angle);
+                    let d_ang = (-0.5 * err) / k_ang;
+                    if let Some(a) = bodies.get_mut(joint.body_a.key()) {
+                        if a.body_type.is_dynamic() {
+                            a.rotate_around_com(-d_ang * inv_ia);
+                        }
+                    }
+                    if let Some(b) = bodies.get_mut(joint.body_b.key()) {
+                        if b.body_type.is_dynamic() {
+                            b.rotate_around_com(d_ang * inv_ib);
+                        }
+                    }
+                }
+            }
+            JointKind::Spring { .. } => {}
+        }
+    }
+}
+
+fn solve_point_to_point_velocity(
+    bodies: &mut SlotMap<RigidBody>,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    local_anchor_a: Vec2,
+    local_anchor_b: Vec2,
+    bias_scale: f32,
+) {
+    let (wa, wb, ra, rb, va, vb, inv_ma, inv_mb, inv_ia, inv_ib) =
+        match (bodies.get(body_a.key()), bodies.get(body_b.key())) {
+            (Some(a), Some(b)) => {
+                let wa = a.isometry().transform_point(local_anchor_a);
+                let wb = b.isometry().transform_point(local_anchor_b);
+                (
+                    wa,
+                    wb,
+                    wa - a.world_center_of_mass(),
+                    wb - b.world_center_of_mass(),
+                    a.velocity_at_point(wa),
+                    b.velocity_at_point(wb),
+                    a.inv_mass(),
+                    b.inv_mass(),
+                    a.inv_inertia(),
+                    b.inv_inertia(),
+                )
+            }
+            _ => return,
+        };
+
+    // 2x2 effective mass matrix K for point-to-point constraint.
+    let k00 = inv_ma + inv_mb + inv_ia * ra.y * ra.y + inv_ib * rb.y * rb.y;
+    let k01 = -inv_ia * ra.x * ra.y - inv_ib * rb.x * rb.y;
+    let k11 = inv_ma + inv_mb + inv_ia * ra.x * ra.x + inv_ib * rb.x * rb.x;
+    let det = k00 * k11 - k01 * k01;
+    if det.abs() < 1e-10 {
+        return;
+    }
+    let rhs = -((vb - va) + (wb - wa) * bias_scale);
+    let inv_det = 1.0 / det;
+    let impulse = Vec2::new(
+        (k11 * rhs.x - k01 * rhs.y) * inv_det,
+        (-k01 * rhs.x + k00 * rhs.y) * inv_det,
+    );
+    apply_impulse_pair(bodies, body_a, body_b, ra, rb, impulse);
+}
+
+fn solve_point_to_point_position(
+    bodies: &mut SlotMap<RigidBody>,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    local_anchor_a: Vec2,
+    local_anchor_b: Vec2,
+) {
+    let (wa, wb, ra, rb, inv_ma, inv_mb, inv_ia, inv_ib) =
+        match (bodies.get(body_a.key()), bodies.get(body_b.key())) {
+            (Some(a), Some(b)) => {
+                let wa = a.isometry().transform_point(local_anchor_a);
+                let wb = b.isometry().transform_point(local_anchor_b);
+                (
+                    wa,
+                    wb,
+                    wa - a.world_center_of_mass(),
+                    wb - b.world_center_of_mass(),
+                    a.inv_mass(),
+                    b.inv_mass(),
+                    a.inv_inertia(),
+                    b.inv_inertia(),
+                )
+            }
+            _ => return,
+        };
+
+    let c = wb - wa;
+    if c.length_squared() < 1e-8 {
+        return;
+    }
+    let k00 = inv_ma + inv_mb + inv_ia * ra.y * ra.y + inv_ib * rb.y * rb.y;
+    let k01 = -inv_ia * ra.x * ra.y - inv_ib * rb.x * rb.y;
+    let k11 = inv_ma + inv_mb + inv_ia * ra.x * ra.x + inv_ib * rb.x * rb.x;
+    let det = k00 * k11 - k01 * k01;
+    if det.abs() < 1e-10 {
+        return;
+    }
+    let rhs = -c * 0.5;
+    let inv_det = 1.0 / det;
+    let imp = Vec2::new(
+        (k11 * rhs.x - k01 * rhs.y) * inv_det,
+        (-k01 * rhs.x + k00 * rhs.y) * inv_det,
+    );
+    apply_position_impulse_pair(bodies, body_a, body_b, ra, rb, imp);
+}
+
+#[inline]
+fn apply_impulse_pair(
+    bodies: &mut SlotMap<RigidBody>,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    r_a: Vec2,
+    r_b: Vec2,
+    impulse: Vec2,
+) {
+    if let Some(a) = bodies.get_mut(body_a.key()) {
+        if a.body_type.is_dynamic() {
+            let im = a.inv_mass();
+            let ii = a.inv_inertia();
+            a.linear_velocity -= impulse * im;
+            a.angular_velocity -= r_a.perp_dot(impulse) * ii;
+        }
+    }
+    if let Some(b) = bodies.get_mut(body_b.key()) {
+        if b.body_type.is_dynamic() {
+            let im = b.inv_mass();
+            let ii = b.inv_inertia();
+            b.linear_velocity += impulse * im;
+            b.angular_velocity += r_b.perp_dot(impulse) * ii;
+        }
+    }
+}
+
+#[inline]
+fn apply_position_impulse_pair(
+    bodies: &mut SlotMap<RigidBody>,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    r_a: Vec2,
+    r_b: Vec2,
+    impulse: Vec2,
+) {
+    if let Some(a) = bodies.get_mut(body_a.key()) {
+        if a.body_type.is_dynamic() {
+            let im = a.inv_mass();
+            let ii = a.inv_inertia();
+            a.position -= impulse * im;
+            a.rotate_around_com(-r_a.perp_dot(impulse) * ii);
+        }
+    }
+    if let Some(b) = bodies.get_mut(body_b.key()) {
+        if b.body_type.is_dynamic() {
+            let im = b.inv_mass();
+            let ii = b.inv_inertia();
+            b.position += impulse * im;
+            b.rotate_around_com(r_b.perp_dot(impulse) * ii);
+        }
+    }
+}
+
+#[inline]
+fn apply_angular_impulse_pair(
+    bodies: &mut SlotMap<RigidBody>,
+    body_a: BodyHandle,
+    body_b: BodyHandle,
+    impulse: f32,
+) {
+    if let Some(a) = bodies.get_mut(body_a.key()) {
+        if a.body_type.is_dynamic() {
+            let ii = a.inv_inertia();
+            a.angular_velocity -= impulse * ii;
+        }
+    }
+    if let Some(b) = bodies.get_mut(body_b.key()) {
+        if b.body_type.is_dynamic() {
+            let ii = b.inv_inertia();
+            b.angular_velocity += impulse * ii;
+        }
+    }
+}
+
+#[inline]
+fn wrap_angle(mut a: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    while a > pi {
+        a -= 2.0 * pi;
+    }
+    while a < -pi {
+        a += 2.0 * pi;
+    }
+    a
+}

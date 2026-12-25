@@ -1,0 +1,957 @@
+//! 3D collision shapes, mass properties, support functions, and local ray tests.
+
+use std::f32::consts::PI;
+
+use math::{Mat3, Vec3};
+
+use crate::{
+    PhysicsError,
+    d3::transform::{Aabb, Isometry},
+};
+
+/// Computed mass, principal diagonal inertia, and local center of mass of a 3D shape or body.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MassProperties {
+    /// Total mass (`0.0` for static/kinematic bodies).
+    pub mass: f32,
+    /// Reciprocal mass (`0.0` for static/kinematic bodies).
+    pub inv_mass: f32,
+    /// Principal moments of inertia `(Ix, Iy, Iz)` in body-local space.
+    pub local_inertia: Vec3,
+    /// Reciprocal principal moments of inertia `(1/Ix, 1/Iy, 1/Iz)`.
+    pub local_inv_inertia: Vec3,
+    /// Center of mass in body-local coordinates.
+    pub local_com: Vec3,
+}
+
+impl Default for MassProperties {
+    fn default() -> MassProperties {
+        MassProperties::ZERO
+    }
+}
+
+impl MassProperties {
+    /// Infinite-mass (immovable) mass properties with zero inverse mass and inertia.
+    pub const ZERO: MassProperties = MassProperties {
+        mass: 0.0,
+        inv_mass: 0.0,
+        local_inertia: Vec3::ZERO,
+        local_inv_inertia: Vec3::ZERO,
+        local_com: Vec3::ZERO,
+    };
+
+    /// Creates mass properties from `mass`, diagonal `local_inertia`, and `local_com`.
+    #[inline]
+    pub fn new(mass: f32, local_inertia: Vec3, local_com: Vec3) -> MassProperties {
+        let inv_mass = if mass > 0.0 && mass.is_finite() {
+            1.0 / mass
+        } else {
+            0.0
+        };
+        let inv_i = |v: f32| {
+            if v > 0.0 && v.is_finite() {
+                1.0 / v
+            } else {
+                0.0
+            }
+        };
+        let local_inv_inertia = Vec3::new(
+            inv_i(local_inertia.x),
+            inv_i(local_inertia.y),
+            inv_i(local_inertia.z),
+        );
+        MassProperties {
+            mass: if inv_mass > 0.0 { mass } else { 0.0 },
+            inv_mass,
+            local_inertia: Vec3::new(
+                if local_inv_inertia.x > 0.0 {
+                    local_inertia.x
+                } else {
+                    0.0
+                },
+                if local_inv_inertia.y > 0.0 {
+                    local_inertia.y
+                } else {
+                    0.0
+                },
+                if local_inv_inertia.z > 0.0 {
+                    local_inertia.z
+                } else {
+                    0.0
+                },
+            ),
+            local_inv_inertia,
+            local_com,
+        }
+    }
+
+    /// Combines multiple mass properties using the 3D parallel-axis theorem (diagonal
+    /// approximation in the parent frame).
+    pub fn combine(parts: &[MassProperties]) -> MassProperties {
+        let mut total_mass = 0.0f32;
+        let mut weighted_com = Vec3::ZERO;
+        for p in parts {
+            if p.mass > 0.0 {
+                total_mass += p.mass;
+                weighted_com += p.local_com * p.mass;
+            }
+        }
+        if total_mass <= 0.0 {
+            return MassProperties::ZERO;
+        }
+        let com = weighted_com / total_mass;
+        let mut total_inertia = Vec3::ZERO;
+        for p in parts {
+            if p.mass > 0.0 {
+                let d = p.local_com - com;
+                let shift = Vec3::new(
+                    d.y * d.y + d.z * d.z,
+                    d.x * d.x + d.z * d.z,
+                    d.x * d.x + d.y * d.y,
+                );
+                total_inertia += p.local_inertia + shift * p.mass;
+            }
+        }
+        MassProperties::new(total_mass, total_inertia, com)
+    }
+
+    /// Transforms these mass properties into a parent frame by `iso`.
+    pub fn transformed(self, iso: Isometry) -> MassProperties {
+        let r = Mat3::from_quat(iso.rotation);
+        let i_mat = Mat3::from_diagonal(self.local_inertia);
+        let rot_i = r.mul_mat3(&i_mat).mul_mat3(&r.transpose());
+        let diag = Vec3::new(rot_i.x_axis.x, rot_i.y_axis.y, rot_i.z_axis.z);
+        MassProperties::new(self.mass, diag, iso.transform_point(self.local_com))
+    }
+}
+
+/// Internal ray hit result against a single 3D shape in world space.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ShapeRayHit {
+    pub(crate) toi: f32,
+    pub(crate) normal: Vec3,
+}
+
+/// A 3D collision geometry attached to a [`Collider`](crate::d3::Collider).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    /// A sphere centered at the local origin.
+    Sphere {
+        /// Positive sphere radius.
+        radius: f32,
+    },
+    /// An axis-aligned box (cuboid) centered at the local origin.
+    Box {
+        /// Positive half-extents `(hx, hy, hz)`.
+        half_extents: Vec3,
+    },
+    /// A vertical capsule along the local Y axis with segment endpoints `(0, -half_height, 0)`
+    /// and `(0, +half_height, 0)`.
+    Capsule {
+        /// Non-negative half-length of the inner segment.
+        half_height: f32,
+        /// Positive hemisphere radius.
+        radius: f32,
+    },
+    /// A convex 3D polyhedron defined by its support vertex set.
+    ConvexHull {
+        /// Finite vertices forming a non-degenerate 3D convex hull.
+        vertices: Vec<Vec3>,
+    },
+    /// A static or kinematic triangle mesh (e.g., terrain or level geometry).
+    TriangleMesh {
+        /// Mesh vertex positions in local space.
+        vertices: Vec<Vec3>,
+        /// Triangle index triples referencing `vertices`.
+        indices: Vec<[u32; 3]>,
+    },
+    /// A composite shape built from one or more positioned child shapes.
+    Compound {
+        /// Child shapes with transforms relative to the compound shape's local origin.
+        parts: Vec<(Isometry, Shape)>,
+    },
+}
+
+impl Shape {
+    /// Creates a sphere of positive `radius`.
+    pub fn sphere(radius: f32) -> Result<Shape, PhysicsError> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(PhysicsError::InvalidShape("sphere radius must be positive"));
+        }
+        Ok(Shape::Sphere { radius })
+    }
+
+    /// Creates a cuboid (box) from positive half-extents `(hx, hy, hz)`.
+    pub fn cuboid(hx: f32, hy: f32, hz: f32) -> Result<Shape, PhysicsError> {
+        Shape::box_shape(Vec3::new(hx, hy, hz))
+    }
+
+    /// Creates a box shape from positive `half_extents`.
+    pub fn box_shape(half_extents: Vec3) -> Result<Shape, PhysicsError> {
+        if !half_extents.x.is_finite()
+            || !half_extents.y.is_finite()
+            || !half_extents.z.is_finite()
+            || half_extents.x <= 0.0
+            || half_extents.y <= 0.0
+            || half_extents.z <= 0.0
+        {
+            return Err(PhysicsError::InvalidShape(
+                "box half extents must be positive",
+            ));
+        }
+        Ok(Shape::Box { half_extents })
+    }
+
+    /// Creates a vertical capsule with non-negative `half_height` and positive `radius`.
+    pub fn capsule(half_height: f32, radius: f32) -> Result<Shape, PhysicsError> {
+        if !half_height.is_finite() || half_height < 0.0 {
+            return Err(PhysicsError::InvalidShape(
+                "capsule half_height must be non-negative",
+            ));
+        }
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(PhysicsError::InvalidShape(
+                "capsule radius must be positive",
+            ));
+        }
+        Ok(Shape::Capsule {
+            half_height,
+            radius,
+        })
+    }
+
+    /// Creates a 3D convex hull shape from at least 4 non-coplanar finite vertices.
+    pub fn convex_hull(points: &[Vec3]) -> Result<Shape, PhysicsError> {
+        if points.len() < 4 {
+            return Err(PhysicsError::InvalidShape(
+                "convex hull requires at least 4 vertices",
+            ));
+        }
+        let mut unique: Vec<Vec3> = Vec::with_capacity(points.len());
+        for &p in points {
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Err(PhysicsError::InvalidShape(
+                    "convex hull vertices must be finite",
+                ));
+            }
+            if unique.iter().all(|q| (*q - p).length_squared() > 1e-10) {
+                unique.push(p);
+            }
+        }
+        if unique.len() < 4 {
+            return Err(PhysicsError::InvalidShape(
+                "convex hull requires at least 4 distinct vertices",
+            ));
+        }
+        // Verify non-coplanarity by checking if any quadruple has non-zero volume.
+        let p0 = unique[0];
+        let mut p1 = None;
+        for &p in &unique[1..] {
+            if (p - p0).length_squared() > 1e-8 {
+                p1 = Some(p);
+                break;
+            }
+        }
+        let Some(p1) = p1 else {
+            return Err(PhysicsError::InvalidShape("convex hull points coincide"));
+        };
+        let e1 = p1 - p0;
+        let mut normal = Vec3::ZERO;
+        for &p in &unique[1..] {
+            let c = e1.cross(p - p0);
+            if c.length_squared() > 1e-8 {
+                normal = c;
+                break;
+            }
+        }
+        if normal.length_squared() <= 1e-8 {
+            return Err(PhysicsError::InvalidShape(
+                "convex hull points are collinear",
+            ));
+        }
+        let has_volume = unique.iter().any(|&p| (p - p0).dot(normal).abs() > 1e-6);
+        if !has_volume {
+            return Err(PhysicsError::InvalidShape(
+                "convex hull points are coplanar",
+            ));
+        }
+
+        Ok(Shape::ConvexHull { vertices: unique })
+    }
+
+    /// Creates a triangle mesh shape from `vertices` and triangle `indices`.
+    ///
+    /// Validates that `indices` is non-empty, all vertices are finite, and all indices are in
+    /// bounds.
+    pub fn triangle_mesh(
+        vertices: Vec<Vec3>,
+        indices: Vec<[u32; 3]>,
+    ) -> Result<Shape, PhysicsError> {
+        if vertices.is_empty() || indices.is_empty() {
+            return Err(PhysicsError::InvalidShape(
+                "triangle mesh must have vertices and at least one triangle",
+            ));
+        }
+        for &v in &vertices {
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                return Err(PhysicsError::InvalidShape(
+                    "triangle mesh vertices must be finite",
+                ));
+            }
+        }
+        let n = vertices.len() as u32;
+        for &[i0, i1, i2] in &indices {
+            if i0 >= n || i1 >= n || i2 >= n {
+                return Err(PhysicsError::InvalidShape(
+                    "triangle mesh index out of bounds",
+                ));
+            }
+        }
+        Ok(Shape::TriangleMesh { vertices, indices })
+    }
+
+    /// Creates a compound shape from a non-empty list of positioned child shapes.
+    pub fn compound(parts: Vec<(Isometry, Shape)>) -> Result<Shape, PhysicsError> {
+        if parts.is_empty() {
+            return Err(PhysicsError::InvalidShape(
+                "compound shape must contain at least one part",
+            ));
+        }
+        Ok(Shape::Compound { parts })
+    }
+
+    /// Computes the world-space [`Aabb`] of this shape at transform `iso`.
+    pub fn aabb(&self, iso: Isometry) -> Aabb {
+        match self {
+            Shape::Sphere { radius } => {
+                Aabb::from_center_half_extents(iso.translation, Vec3::splat(*radius))
+            }
+            Shape::Box { half_extents } => {
+                let m = Mat3::from_quat(iso.rotation);
+                let hx = m.x_axis.x.abs() * half_extents.x
+                    + m.y_axis.x.abs() * half_extents.y
+                    + m.z_axis.x.abs() * half_extents.z;
+                let hy = m.x_axis.y.abs() * half_extents.x
+                    + m.y_axis.y.abs() * half_extents.y
+                    + m.z_axis.y.abs() * half_extents.z;
+                let hz = m.x_axis.z.abs() * half_extents.x
+                    + m.y_axis.z.abs() * half_extents.y
+                    + m.z_axis.z.abs() * half_extents.z;
+                Aabb::from_center_half_extents(iso.translation, Vec3::new(hx, hy, hz))
+            }
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let a = iso.transform_point(Vec3::new(0.0, -*half_height, 0.0));
+                let b = iso.transform_point(Vec3::new(0.0, *half_height, 0.0));
+                let r = Vec3::splat(*radius);
+                Aabb::from_min_max(a.min(b) - r, a.max(b) + r)
+            }
+            Shape::ConvexHull { vertices } => {
+                let mut min = Vec3::MAX;
+                let mut max = Vec3::MIN;
+                for &v in vertices {
+                    let w = iso.transform_point(v);
+                    min = min.min(w);
+                    max = max.max(w);
+                }
+                Aabb::from_min_max(min, max)
+            }
+            Shape::TriangleMesh { vertices, .. } => {
+                let mut min = Vec3::MAX;
+                let mut max = Vec3::MIN;
+                for &v in vertices {
+                    let w = iso.transform_point(v);
+                    min = min.min(w);
+                    max = max.max(w);
+                }
+                Aabb::from_min_max(min, max)
+            }
+            Shape::Compound { parts } => {
+                let mut aabb = Aabb::EMPTY;
+                for (local_iso, child) in parts {
+                    aabb = aabb.union(child.aabb(iso.mul(*local_iso)));
+                }
+                aabb
+            }
+        }
+    }
+
+    /// Computes mass properties for a given uniform volume `density`.
+    pub fn mass_properties(&self, density: f32) -> MassProperties {
+        if density <= 0.0 || !density.is_finite() {
+            return MassProperties::ZERO;
+        }
+        match self {
+            Shape::Sphere { radius } => {
+                let vol = (4.0 / 3.0) * PI * radius * radius * radius;
+                let mass = vol * density;
+                let i = 0.4 * mass * radius * radius;
+                MassProperties::new(mass, Vec3::splat(i), Vec3::ZERO)
+            }
+            Shape::Box { half_extents } => {
+                let w = 2.0 * half_extents.x;
+                let h = 2.0 * half_extents.y;
+                let d = 2.0 * half_extents.z;
+                let mass = w * h * d * density;
+                let ix = mass * (h * h + d * d) / 12.0;
+                let iy = mass * (w * w + d * d) / 12.0;
+                let iz = mass * (w * w + h * h) / 12.0;
+                MassProperties::new(mass, Vec3::new(ix, iy, iz), Vec3::ZERO)
+            }
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let h = 2.0 * *half_height;
+                let r2 = radius * radius;
+                let cyl_mass = PI * r2 * h * density;
+                let sph_mass = (4.0 / 3.0) * PI * r2 * radius * density;
+                let total_mass = cyl_mass + sph_mass;
+
+                let cyl_iy = 0.5 * cyl_mass * r2;
+                let cyl_ixz = cyl_mass * (3.0 * r2 + h * h) / 12.0;
+                let sph_iy = 0.4 * sph_mass * r2;
+                let sph_ixz =
+                    sph_mass * (0.4 * r2 + half_height * half_height + 0.75 * radius * half_height);
+
+                let ix = cyl_ixz + sph_ixz;
+                let iy = cyl_iy + sph_iy;
+                MassProperties::new(total_mass, Vec3::new(ix, iy, ix), Vec3::ZERO)
+            }
+            Shape::ConvexHull { vertices } => {
+                let mut min = Vec3::MAX;
+                let mut max = Vec3::MIN;
+                let mut sum = Vec3::ZERO;
+                for &v in vertices {
+                    min = min.min(v);
+                    max = max.max(v);
+                    sum += v;
+                }
+                let com = sum / vertices.len() as f32;
+                let e = (max - min).max(Vec3::splat(0.05));
+                // Approximate convex hull volume (~0.6 of bounding box) and diagonal inertia.
+                let mass = (e.x * e.y * e.z * 0.6) * density;
+                let ix = mass * (e.y * e.y + e.z * e.z) / 12.0;
+                let iy = mass * (e.x * e.x + e.z * e.z) / 12.0;
+                let iz = mass * (e.x * e.x + e.y * e.y) / 12.0;
+                MassProperties::new(mass, Vec3::new(ix, iy, iz), com)
+            }
+            Shape::TriangleMesh { .. } => MassProperties::ZERO,
+            Shape::Compound { parts } => {
+                let mut child_props = Vec::with_capacity(parts.len());
+                for (local_iso, child) in parts {
+                    child_props.push(child.mass_properties(density).transformed(*local_iso));
+                }
+                MassProperties::combine(&child_props)
+            }
+        }
+    }
+
+    /// World-space support point of a convex shape along `dir`.
+    pub(crate) fn support_world(&self, iso: Isometry, dir: Vec3) -> Vec3 {
+        let local_dir = iso.inverse_rotate_vec(dir);
+        let local_pt = self.support_local(local_dir);
+        iso.transform_point(local_pt)
+    }
+
+    /// Local-space support point along `dir`.
+    pub(crate) fn support_local(&self, dir: Vec3) -> Vec3 {
+        match self {
+            Shape::Sphere { radius } => dir.normalize_or_zero() * *radius,
+            Shape::Box { half_extents } => Vec3::new(
+                if dir.x >= 0.0 {
+                    half_extents.x
+                } else {
+                    -half_extents.x
+                },
+                if dir.y >= 0.0 {
+                    half_extents.y
+                } else {
+                    -half_extents.y
+                },
+                if dir.z >= 0.0 {
+                    half_extents.z
+                } else {
+                    -half_extents.z
+                },
+            ),
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let center = Vec3::new(
+                    0.0,
+                    if dir.y >= 0.0 {
+                        *half_height
+                    } else {
+                        -*half_height
+                    },
+                    0.0,
+                );
+                center + dir.normalize_or_zero() * *radius
+            }
+            Shape::ConvexHull { vertices } | Shape::TriangleMesh { vertices, .. } => {
+                if vertices.is_empty() {
+                    return Vec3::ZERO;
+                }
+                let mut best = vertices[0];
+                let mut best_dot = best.dot(dir);
+                for &v in &vertices[1..] {
+                    let d = v.dot(dir);
+                    if d > best_dot {
+                        best_dot = d;
+                        best = v;
+                    }
+                }
+                best
+            }
+            Shape::Compound { parts } => {
+                let mut best = Vec3::ZERO;
+                let mut best_dot = f32::NEG_INFINITY;
+                for (local_iso, child) in parts {
+                    let p = child.support_world(*local_iso, dir);
+                    let d = p.dot(dir);
+                    if d > best_dot {
+                        best_dot = d;
+                        best = p;
+                    }
+                }
+                best
+            }
+        }
+    }
+
+    /// Returns `true` if world-space `point` lies inside or on the boundary of this shape.
+    pub fn contains_point(&self, iso: Isometry, point: Vec3) -> bool {
+        let local = iso.inverse_transform_point(point);
+        match self {
+            Shape::Sphere { radius } => local.length_squared() <= radius * radius,
+            Shape::Box { half_extents } => {
+                local.x.abs() <= half_extents.x
+                    && local.y.abs() <= half_extents.y
+                    && local.z.abs() <= half_extents.z
+            }
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let cy = local.y.clamp(-*half_height, *half_height);
+                (local - Vec3::new(0.0, cy, 0.0)).length_squared() <= radius * radius
+            }
+            Shape::ConvexHull { .. } => {
+                let pt_shape = Shape::Sphere { radius: 1e-4 };
+                crate::d3::narrowphase::shapes_overlap(
+                    self,
+                    iso,
+                    &pt_shape,
+                    Isometry::from_translation(point),
+                )
+            }
+            Shape::TriangleMesh { vertices, indices } => {
+                for &[i0, i1, i2] in indices {
+                    let closest = closest_point_on_triangle(
+                        local,
+                        vertices[i0 as usize],
+                        vertices[i1 as usize],
+                        vertices[i2 as usize],
+                    );
+                    if (local - closest).length_squared() <= 1e-6 {
+                        return true;
+                    }
+                }
+                false
+            }
+            Shape::Compound { parts } => parts
+                .iter()
+                .any(|(local_iso, child)| child.contains_point(iso.mul(*local_iso), point)),
+        }
+    }
+
+    /// Casts a ray `origin + t * dir` (`t in [0, max_toi]`) against this shape in world space.
+    pub(crate) fn ray_cast(
+        &self,
+        iso: Isometry,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f32,
+    ) -> Option<ShapeRayHit> {
+        let local_o = iso.inverse_transform_point(origin);
+        let local_d = iso.inverse_rotate_vec(dir);
+        let hit = match self {
+            Shape::Sphere { radius } => ray_cast_sphere(local_o, local_d, *radius, max_toi),
+            Shape::Box { half_extents } => ray_cast_box(local_o, local_d, *half_extents, max_toi),
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => ray_cast_capsule(local_o, local_d, *half_height, *radius, max_toi),
+            Shape::ConvexHull { .. } => {
+                // Use tiny-sphere sweep against the convex hull for exact ray hit.
+                let probe = Shape::Sphere { radius: 1e-4 };
+                return crate::d3::narrowphase::shape_cast_3d(
+                    &probe,
+                    Isometry::from_translation(origin),
+                    dir,
+                    self,
+                    iso,
+                    max_toi,
+                )
+                .map(|r| ShapeRayHit {
+                    toi: r.toi,
+                    normal: r.normal,
+                });
+            }
+            Shape::TriangleMesh { vertices, indices } => {
+                ray_cast_trimesh(local_o, local_d, vertices, indices, max_toi)
+            }
+            Shape::Compound { parts } => {
+                let mut best: Option<ShapeRayHit> = None;
+                let mut limit = max_toi;
+                for (local_iso, child) in parts {
+                    if let Some(h) = child.ray_cast(iso.mul(*local_iso), origin, dir, limit) {
+                        limit = h.toi;
+                        best = Some(h);
+                    }
+                }
+                return best;
+            }
+        };
+        hit.map(|h| ShapeRayHit {
+            toi: h.toi,
+            normal: iso.rotate_vec(h.normal).normalize_or_zero(),
+        })
+    }
+
+    /// Approximate bounding radius from local origin (used for CCD motion estimation).
+    pub(crate) fn bounding_radius(&self) -> f32 {
+        match self {
+            Shape::Sphere { radius } => *radius,
+            Shape::Box { half_extents } => half_extents.length(),
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => *half_height + *radius,
+            Shape::ConvexHull { vertices } | Shape::TriangleMesh { vertices, .. } => {
+                vertices.iter().map(|v| v.length()).fold(0.0f32, f32::max)
+            }
+            Shape::Compound { parts } => parts
+                .iter()
+                .map(|(iso, c)| iso.translation.length() + c.bounding_radius())
+                .fold(0.0f32, f32::max),
+        }
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+pub(crate) fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
+fn ray_cast_sphere(origin: Vec3, dir: Vec3, radius: f32, max_toi: f32) -> Option<ShapeRayHit> {
+    let a = dir.dot(dir);
+    if a < 1e-12 {
+        return None;
+    }
+    let b = origin.dot(dir);
+    let c = origin.dot(origin) - radius * radius;
+    if c <= 0.0 {
+        let n = origin.normalize_or_zero();
+        return Some(ShapeRayHit {
+            toi: 0.0,
+            normal: if n.length_squared() > 0.0 {
+                n
+            } else {
+                -dir.normalize_or_zero()
+            },
+        });
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    if t >= 0.0 && t <= max_toi {
+        let hit_pt = origin + dir * t;
+        Some(ShapeRayHit {
+            toi: t,
+            normal: hit_pt.normalize_or_zero(),
+        })
+    } else {
+        None
+    }
+}
+
+fn ray_cast_box(origin: Vec3, dir: Vec3, half: Vec3, max_toi: f32) -> Option<ShapeRayHit> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_toi;
+    let mut hit_normal = Vec3::ZERO;
+
+    let slabs = [
+        (origin.x, dir.x, half.x, Vec3::NEG_X, Vec3::X),
+        (origin.y, dir.y, half.y, Vec3::NEG_Y, Vec3::Y),
+        (origin.z, dir.z, half.z, Vec3::NEG_Z, Vec3::Z),
+    ];
+
+    for (o, d, h, n_neg, n_pos) in slabs {
+        if d.abs() < 1e-12 {
+            if o < -h || o > h {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (-h - o) * inv;
+            let mut t2 = (h - o) * inv;
+            let mut n = n_neg;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+                n = n_pos;
+            }
+            if t1 > tmin {
+                tmin = t1;
+                hit_normal = n;
+            }
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+
+    if hit_normal.length_squared() == 0.0 {
+        let dx = half.x - origin.x.abs();
+        let dy = half.y - origin.y.abs();
+        let dz = half.z - origin.z.abs();
+        if dx <= dy && dx <= dz {
+            hit_normal = Vec3::new(if origin.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0);
+        } else if dy <= dz {
+            hit_normal = Vec3::new(0.0, if origin.y >= 0.0 { 1.0 } else { -1.0 }, 0.0);
+        } else {
+            hit_normal = Vec3::new(0.0, 0.0, if origin.z >= 0.0 { 1.0 } else { -1.0 });
+        }
+    }
+
+    Some(ShapeRayHit {
+        toi: tmin,
+        normal: hit_normal,
+    })
+}
+
+fn ray_cast_capsule(
+    origin: Vec3,
+    dir: Vec3,
+    half_height: f32,
+    radius: f32,
+    max_toi: f32,
+) -> Option<ShapeRayHit> {
+    let mut best: Option<ShapeRayHit> = None;
+    let mut limit = max_toi;
+
+    // Top and bottom hemisphere caps.
+    for cy in [-half_height, half_height] {
+        let rel = origin - Vec3::new(0.0, cy, 0.0);
+        if let Some(h) = ray_cast_sphere(rel, dir, radius, limit) {
+            limit = h.toi;
+            best = Some(h);
+        }
+    }
+
+    // Infinite cylinder x^2 + z^2 = r^2 clipped to y in [-half_height, half_height].
+    let a = dir.x * dir.x + dir.z * dir.z;
+    let b = origin.x * dir.x + origin.z * dir.z;
+    let c = origin.x * origin.x + origin.z * origin.z - radius * radius;
+    if c <= 0.0 && origin.y.abs() <= half_height {
+        let n = Vec3::new(origin.x, 0.0, origin.z).normalize_or_zero();
+        return Some(ShapeRayHit {
+            toi: 0.0,
+            normal: if n.length_squared() > 0.0 { n } else { Vec3::X },
+        });
+    }
+    if a > 1e-12 {
+        let disc = b * b - a * c;
+        if disc >= 0.0 {
+            let t = (-b - disc.sqrt()) / a;
+            if t >= 0.0 && t <= limit {
+                let p = origin + dir * t;
+                if p.y >= -half_height && p.y <= half_height {
+                    let n = Vec3::new(p.x, 0.0, p.z).normalize_or_zero();
+                    best = Some(ShapeRayHit { toi: t, normal: n });
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Möller–Trumbore ray vs triangle mesh test.
+fn ray_cast_trimesh(
+    origin: Vec3,
+    dir: Vec3,
+    vertices: &[Vec3],
+    indices: &[[u32; 3]],
+    max_toi: f32,
+) -> Option<ShapeRayHit> {
+    let mut best: Option<ShapeRayHit> = None;
+    let mut limit = max_toi;
+
+    for &[i0, i1, i2] in indices {
+        let v0 = vertices[i0 as usize];
+        let v1 = vertices[i1 as usize];
+        let v2 = vertices[i2 as usize];
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let pvec = dir.cross(e2);
+        let det = e1.dot(pvec);
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = origin - v0;
+        let u = tvec.dot(pvec) * inv_det;
+        if u < 0.0 || u > 1.0 {
+            continue;
+        }
+        let qvec = tvec.cross(e1);
+        let v = dir.dot(qvec) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = e2.dot(qvec) * inv_det;
+        if t >= 0.0 && t <= limit {
+            let mut n = e1.cross(e2).normalize_or_zero();
+            if n.dot(dir) > 0.0 {
+                n = -n;
+            }
+            limit = t;
+            best = Some(ShapeRayHit { toi: t, normal: n });
+        }
+    }
+
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_3d_mass_properties_contains_aabb_and_rays() {
+        let sph = Shape::sphere(1.0).unwrap();
+        let mp_s = sph.mass_properties(1.0);
+        let expected_m = (4.0 / 3.0) * PI;
+        assert!((mp_s.mass - expected_m).abs() < 1e-4);
+        assert!((mp_s.local_inertia.x - 0.4 * expected_m).abs() < 1e-4);
+        assert!(sph.contains_point(Isometry::IDENTITY, Vec3::new(0.5, 0.0, 0.0)));
+        assert!(!sph.contains_point(Isometry::IDENTITY, Vec3::new(1.5, 0.0, 0.0)));
+
+        let b = Shape::box_shape(Vec3::new(1.0, 0.5, 0.5)).unwrap();
+        let mp_b = b.mass_properties(2.0);
+        // Volume = 2 * 1 * 1 = 2, mass = 4
+        assert!((mp_b.mass - 4.0).abs() < 1e-4);
+        assert!(b.contains_point(Isometry::IDENTITY, Vec3::new(0.5, 0.2, 0.2)));
+
+        let cap = Shape::capsule(0.5, 0.25).unwrap();
+        assert!(cap.contains_point(Isometry::IDENTITY, Vec3::new(0.0, 0.7, 0.0)));
+        assert!(!cap.contains_point(Isometry::IDENTITY, Vec3::new(0.4, 0.0, 0.0)));
+        let cap_hit = cap
+            .ray_cast(Isometry::IDENTITY, Vec3::new(-2.0, 0.2, 0.0), Vec3::X, 5.0)
+            .unwrap();
+        assert!((cap_hit.toi - 1.75).abs() < 1e-4);
+
+        let hull = Shape::convex_hull(&[
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ])
+        .unwrap();
+        assert!(hull.contains_point(Isometry::IDENTITY, Vec3::ZERO));
+        assert!(!hull.contains_point(Isometry::IDENTITY, Vec3::new(0.9, 0.9, 0.9)));
+        let hull_hit = hull
+            .ray_cast(Isometry::IDENTITY, Vec3::new(-5.0, 0.0, 0.0), Vec3::X, 20.0)
+            .unwrap();
+        assert!((hull_hit.toi - 4.0).abs() < 0.05);
+
+        let mesh = Shape::triangle_mesh(
+            vec![
+                Vec3::new(-1.0, 0.0, -1.0),
+                Vec3::new(1.0, 0.0, -1.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        assert_eq!(mesh.mass_properties(1.0), MassProperties::ZERO);
+        assert!(mesh.contains_point(Isometry::IDENTITY, Vec3::ZERO));
+
+        let comp = Shape::compound(
+            vec![
+            (
+                Isometry::from_translation(Vec3::new(-1.0, 0.0, 0.0)),
+                Shape::sphere(0.5).unwrap(),
+            ),
+            (
+                Isometry::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                Shape::sphere(0.5).unwrap(),
+            ),
+        ],
+        )
+        .unwrap();
+        let aabb = comp.aabb(Isometry::IDENTITY);
+        assert!((aabb.extents().x - 3.0).abs() < 1e-4);
+        let comp_hit = comp
+            .ray_cast(Isometry::IDENTITY, Vec3::new(-3.0, 0.0, 0.0), Vec3::X, 10.0)
+            .unwrap();
+        assert!((comp_hit.toi - 1.5).abs() < 1e-4);
+
+        let shifted = mp_s.transformed(Isometry::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+        assert_eq!(shifted.local_com, Vec3::new(2.0, 0.0, 0.0));
+    }
+}

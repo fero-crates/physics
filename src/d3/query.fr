@@ -1,0 +1,35 @@
+//! 3D spatial query result types.
+
+use math::Vec3;
+
+use crate::{BodyHandle, ColliderHandle};
+
+/// Hit record returned by 3D raycast queries.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RayHit {
+    /// Hit collider handle.
+    pub collider: ColliderHandle,
+    /// Parent rigid body handle of the hit collider.
+    pub body: BodyHandle,
+    /// Ray parameter `t` such that `point = origin + dir * toi`.
+    pub toi: f32,
+    /// World-space impact point.
+    pub point: Vec3,
+    /// Outward unit surface normal at the impact point.
+    pub normal: Vec3,
+}
+
+/// Hit record returned by 3D shape-cast (sweep) queries.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ShapeCastHit {
+    /// Hit collider handle.
+    pub collider: ColliderHandle,
+    /// Parent rigid body handle of the hit collider.
+    pub body: BodyHandle,
+    /// Sweep time of impact `t` in `[0, max_toi]`.
+    pub toi: f32,
+    /// World-space contact witness point on the target collider.
+    pub point: Vec3,
+    /// Unit surface normal pointing away from the hit collider toward the cast shape.
+    pub normal: Vec3,
+}

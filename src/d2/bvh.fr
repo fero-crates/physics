@@ -1,0 +1,500 @@
+//! 2D Dynamic AABB Tree (BVH) broadphase for incremental updates and spatial queries.
+
+use math::Vec2;
+
+use crate::{ColliderHandle, d2::transform::Aabb};
+
+const NULL_NODE: i32 = -1;
+const FAT_MARGIN: f32 = 0.1;
+const DISPLACEMENT_MULTIPLIER: f32 = 2.0;
+
+#[derive(Clone, Debug)]
+struct Node {
+    aabb: Aabb,
+    collider: ColliderHandle,
+    parent: i32,
+    left: i32,
+    right: i32,
+    height: i32,
+}
+
+impl Node {
+    fn empty(next_free: i32) -> Node {
+        Node {
+            aabb: Aabb::EMPTY,
+            collider: ColliderHandle::NULL,
+            parent: next_free,
+            left: NULL_NODE,
+            right: NULL_NODE,
+            height: -1,
+        }
+    }
+
+    #[inline]
+    fn is_leaf(&self) -> bool {
+        self.left == NULL_NODE
+    }
+}
+
+/// Dynamic AABB bounding volume hierarchy for 2D broadphase and spatial queries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Bvh {
+    root: i32,
+    nodes: Vec<Node>,
+    free_list: i32,
+}
+
+impl Bvh {
+    pub(crate) fn new() -> Bvh {
+        Bvh {
+            root: NULL_NODE,
+            nodes: Vec::new(),
+            free_list: NULL_NODE,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.root = NULL_NODE;
+        self.nodes.clear();
+        self.free_list = NULL_NODE;
+    }
+
+    fn alloc_node(&mut self) -> i32 {
+        if self.free_list != NULL_NODE {
+            let id = self.free_list;
+            self.free_list = self.nodes[id as usize].parent;
+            let n = &mut self.nodes[id as usize];
+            n.parent = NULL_NODE;
+            n.left = NULL_NODE;
+            n.right = NULL_NODE;
+            n.height = 0;
+            n.collider = ColliderHandle::NULL;
+            id
+        } else {
+            let id = self.nodes.len() as i32;
+            self.nodes.push(Node {
+                aabb: Aabb::EMPTY,
+                collider: ColliderHandle::NULL,
+                parent: NULL_NODE,
+                left: NULL_NODE,
+                right: NULL_NODE,
+                height: 0,
+            });
+            id
+        }
+    }
+
+    fn free_node(&mut self, id: i32) {
+        self.nodes[id as usize] = Node::empty(self.free_list);
+        self.free_list = id;
+    }
+
+    pub(crate) fn insert(&mut self, collider: ColliderHandle, aabb: Aabb) -> i32 {
+        let leaf = self.alloc_node();
+        self.nodes[leaf as usize].aabb = aabb.expanded(FAT_MARGIN);
+        self.nodes[leaf as usize].collider = collider;
+        self.nodes[leaf as usize].height = 0;
+        self.insert_leaf(leaf);
+        leaf
+    }
+
+    pub(crate) fn remove(&mut self, proxy: i32) {
+        if proxy == NULL_NODE || (proxy as usize) >= self.nodes.len() {
+            return;
+        }
+        self.remove_leaf(proxy);
+        self.free_node(proxy);
+    }
+
+    pub(crate) fn update(&mut self, proxy: i32, aabb: Aabb, displacement: Vec2) -> bool {
+        let fat = aabb.expanded(FAT_MARGIN);
+        let cur = self.nodes[proxy as usize].aabb;
+        let huge = fat.expanded(FAT_MARGIN * 4.0);
+        if cur.contains_aabb(aabb) && huge.contains_aabb(cur) {
+            return false;
+        }
+        self.remove_leaf(proxy);
+        let swept = fat.swept(displacement * DISPLACEMENT_MULTIPLIER);
+        self.nodes[proxy as usize].aabb = swept;
+        self.insert_leaf(proxy);
+        true
+    }
+
+    pub(crate) fn fat_aabb(&self, proxy: i32) -> Aabb {
+        self.nodes[proxy as usize].aabb
+    }
+
+    pub(crate) fn query_aabb(&self, query: Aabb, mut callback: impl FnMut(ColliderHandle) -> bool) {
+        if self.root == NULL_NODE {
+            return;
+        }
+        let mut stack = Vec::with_capacity(64);
+        stack.push(self.root);
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id as usize];
+            if !node.aabb.intersects(query) {
+                continue;
+            }
+            if node.is_leaf() {
+                if !callback(node.collider) {
+                    return;
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+
+    pub(crate) fn query_point(
+        &self,
+        point: Vec2,
+        mut callback: impl FnMut(ColliderHandle) -> bool,
+    ) {
+        if self.root == NULL_NODE {
+            return;
+        }
+        let mut stack = Vec::with_capacity(64);
+        stack.push(self.root);
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id as usize];
+            if !node.aabb.contains_point(point) {
+                continue;
+            }
+            if node.is_leaf() {
+                if !callback(node.collider) {
+                    return;
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+
+    /// Traverses leaves whose AABB intersects the ray, passing the current `max_toi` so the
+    /// callback can shrink it on each closer hit.
+    pub(crate) fn ray_cast(
+        &self,
+        origin: Vec2,
+        dir: Vec2,
+        mut max_toi: f32,
+        mut callback: impl FnMut(ColliderHandle, f32) -> f32,
+    ) {
+        if self.root == NULL_NODE {
+            return;
+        }
+        let mut stack = Vec::with_capacity(64);
+        stack.push(self.root);
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id as usize];
+            if node.aabb.ray_intersect(origin, dir, max_toi).is_none() {
+                continue;
+            }
+            if node.is_leaf() {
+                max_toi = callback(node.collider, max_toi);
+                if max_toi < 0.0 {
+                    return;
+                }
+            } else {
+                let left_t = self.nodes[node.left as usize]
+                    .aabb
+                    .ray_intersect(origin, dir, max_toi);
+                let right_t = self.nodes[node.right as usize]
+                    .aabb
+                    .ray_intersect(origin, dir, max_toi);
+                match (left_t, right_t) {
+                    (Some(lt), Some(rt)) => {
+                        // Push farther child first so nearer is popped first.
+                        if lt < rt {
+                            stack.push(node.right);
+                            stack.push(node.left);
+                        } else {
+                            stack.push(node.left);
+                            stack.push(node.right);
+                        }
+                    }
+                    (Some(_), None) => stack.push(node.left),
+                    (None, Some(_)) => stack.push(node.right),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    fn insert_leaf(&mut self, leaf: i32) {
+        if self.root == NULL_NODE {
+            self.root = leaf;
+            self.nodes[leaf as usize].parent = NULL_NODE;
+            return;
+        }
+
+        let leaf_aabb = self.nodes[leaf as usize].aabb;
+        let mut index = self.root;
+        while !self.nodes[index as usize].is_leaf() {
+            let left = self.nodes[index as usize].left;
+            let right = self.nodes[index as usize].right;
+            let area = self.nodes[index as usize].aabb.perimeter();
+            let combined = self.nodes[index as usize].aabb.union(leaf_aabb);
+            let combined_area = combined.perimeter();
+
+            let cost = 2.0 * combined_area;
+            let inheritance_cost = 2.0 * (combined_area - area);
+
+            let left_node = &self.nodes[left as usize];
+            let cost_left = if left_node.is_leaf() {
+                leaf_aabb.union(left_node.aabb).perimeter() + inheritance_cost
+            } else {
+                let old_area = left_node.aabb.perimeter();
+                let new_area = leaf_aabb.union(left_node.aabb).perimeter();
+                (new_area - old_area) + inheritance_cost
+            };
+
+            let right_node = &self.nodes[right as usize];
+            let cost_right = if right_node.is_leaf() {
+                leaf_aabb.union(right_node.aabb).perimeter() + inheritance_cost
+            } else {
+                let old_area = right_node.aabb.perimeter();
+                let new_area = leaf_aabb.union(right_node.aabb).perimeter();
+                (new_area - old_area) + inheritance_cost
+            };
+
+            if cost < cost_left && cost < cost_right {
+                break;
+            }
+            index = if cost_left < cost_right { left } else { right };
+        }
+
+        let sibling = index;
+        let old_parent = self.nodes[sibling as usize].parent;
+        let new_parent = self.alloc_node();
+        self.nodes[new_parent as usize].parent = old_parent;
+        self.nodes[new_parent as usize].aabb = leaf_aabb.union(self.nodes[sibling as usize].aabb);
+        self.nodes[new_parent as usize].height = self.nodes[sibling as usize].height + 1;
+        self.nodes[new_parent as usize].left = sibling;
+        self.nodes[new_parent as usize].right = leaf;
+        self.nodes[sibling as usize].parent = new_parent;
+        self.nodes[leaf as usize].parent = new_parent;
+
+        if old_parent != NULL_NODE {
+            if self.nodes[old_parent as usize].left == sibling {
+                self.nodes[old_parent as usize].left = new_parent;
+            } else {
+                self.nodes[old_parent as usize].right = new_parent;
+            }
+        } else {
+            self.root = new_parent;
+        }
+
+        self.fix_upwards(self.nodes[leaf as usize].parent);
+    }
+
+    fn remove_leaf(&mut self, leaf: i32) {
+        if leaf == self.root {
+            self.root = NULL_NODE;
+            return;
+        }
+        let parent = self.nodes[leaf as usize].parent;
+        let grand_parent = self.nodes[parent as usize].parent;
+        let sibling = if self.nodes[parent as usize].left == leaf {
+            self.nodes[parent as usize].right
+        } else {
+            self.nodes[parent as usize].left
+        };
+
+        if grand_parent != NULL_NODE {
+            if self.nodes[grand_parent as usize].left == parent {
+                self.nodes[grand_parent as usize].left = sibling;
+            } else {
+                self.nodes[grand_parent as usize].right = sibling;
+            }
+            self.nodes[sibling as usize].parent = grand_parent;
+            self.free_node(parent);
+            self.fix_upwards(grand_parent);
+        } else {
+            self.root = sibling;
+            self.nodes[sibling as usize].parent = NULL_NODE;
+            self.free_node(parent);
+        }
+    }
+
+    fn fix_upwards(&mut self, mut index: i32) {
+        while index != NULL_NODE {
+            index = self.balance(index);
+            let left = self.nodes[index as usize].left;
+            let right = self.nodes[index as usize].right;
+            self.nodes[index as usize].height = 1 + self.nodes[left as usize]
+                .height
+                .max(self.nodes[right as usize].height);
+            self.nodes[index as usize].aabb = self.nodes[left as usize]
+                .aabb
+                .union(self.nodes[right as usize].aabb);
+            index = self.nodes[index as usize].parent;
+        }
+    }
+
+    fn balance(&mut self, ia: i32) -> i32 {
+        let a = &self.nodes[ia as usize];
+        if a.is_leaf() || a.height < 2 {
+            return ia;
+        }
+        let ib = a.left;
+        let ic = a.right;
+        let balance = self.nodes[ic as usize].height - self.nodes[ib as usize].height;
+
+        if balance > 1 {
+            let i_f = self.nodes[ic as usize].left;
+            let i_g = self.nodes[ic as usize].right;
+            let parent_a = self.nodes[ia as usize].parent;
+
+            self.nodes[ic as usize].left = ia;
+            self.nodes[ic as usize].parent = parent_a;
+            self.nodes[ia as usize].parent = ic;
+
+            if parent_a != NULL_NODE {
+                if self.nodes[parent_a as usize].left == ia {
+                    self.nodes[parent_a as usize].left = ic;
+                } else {
+                    self.nodes[parent_a as usize].right = ic;
+                }
+            } else {
+                self.root = ic;
+            }
+
+            if self.nodes[i_f as usize].height > self.nodes[i_g as usize].height {
+                self.nodes[ic as usize].right = i_f;
+                self.nodes[ia as usize].right = i_g;
+                self.nodes[i_g as usize].parent = ia;
+                self.nodes[ia as usize].aabb = self.nodes[ib as usize]
+                    .aabb
+                    .union(self.nodes[i_g as usize].aabb);
+                self.nodes[ic as usize].aabb = self.nodes[ia as usize]
+                    .aabb
+                    .union(self.nodes[i_f as usize].aabb);
+                self.nodes[ia as usize].height = 1 + self.nodes[ib as usize]
+                    .height
+                    .max(self.nodes[i_g as usize].height);
+                self.nodes[ic as usize].height = 1 + self.nodes[ia as usize]
+                    .height
+                    .max(self.nodes[i_f as usize].height);
+            } else {
+                self.nodes[ic as usize].right = i_g;
+                self.nodes[ia as usize].right = i_f;
+                self.nodes[i_f as usize].parent = ia;
+                self.nodes[ia as usize].aabb = self.nodes[ib as usize]
+                    .aabb
+                    .union(self.nodes[i_f as usize].aabb);
+                self.nodes[ic as usize].aabb = self.nodes[ia as usize]
+                    .aabb
+                    .union(self.nodes[i_g as usize].aabb);
+                self.nodes[ia as usize].height = 1 + self.nodes[ib as usize]
+                    .height
+                    .max(self.nodes[i_f as usize].height);
+                self.nodes[ic as usize].height = 1 + self.nodes[ia as usize]
+                    .height
+                    .max(self.nodes[i_g as usize].height);
+            }
+            return ic;
+        }
+
+        if balance < -1 {
+            let i_d = self.nodes[ib as usize].left;
+            let i_e = self.nodes[ib as usize].right;
+            let parent_a = self.nodes[ia as usize].parent;
+
+            self.nodes[ib as usize].left = ia;
+            self.nodes[ib as usize].parent = parent_a;
+            self.nodes[ia as usize].parent = ib;
+
+            if parent_a != NULL_NODE {
+                if self.nodes[parent_a as usize].left == ia {
+                    self.nodes[parent_a as usize].left = ib;
+                } else {
+                    self.nodes[parent_a as usize].right = ib;
+                }
+            } else {
+                self.root = ib;
+            }
+
+            if self.nodes[i_d as usize].height > self.nodes[i_e as usize].height {
+                self.nodes[ib as usize].right = i_d;
+                self.nodes[ia as usize].left = i_e;
+                self.nodes[i_e as usize].parent = ia;
+                self.nodes[ia as usize].aabb = self.nodes[ic as usize]
+                    .aabb
+                    .union(self.nodes[i_e as usize].aabb);
+                self.nodes[ib as usize].aabb = self.nodes[ia as usize]
+                    .aabb
+                    .union(self.nodes[i_d as usize].aabb);
+                self.nodes[ia as usize].height = 1 + self.nodes[ic as usize]
+                    .height
+                    .max(self.nodes[i_e as usize].height);
+                self.nodes[ib as usize].height = 1 + self.nodes[ia as usize]
+                    .height
+                    .max(self.nodes[i_d as usize].height);
+            } else {
+                self.nodes[ib as usize].right = i_e;
+                self.nodes[ia as usize].left = i_d;
+                self.nodes[i_d as usize].parent = ia;
+                self.nodes[ia as usize].aabb = self.nodes[ic as usize]
+                    .aabb
+                    .union(self.nodes[i_d as usize].aabb);
+                self.nodes[ib as usize].aabb = self.nodes[ia as usize]
+                    .aabb
+                    .union(self.nodes[i_e as usize].aabb);
+                self.nodes[ia as usize].height = 1 + self.nodes[ic as usize]
+                    .height
+                    .max(self.nodes[i_d as usize].height);
+                self.nodes[ib as usize].height = 1 + self.nodes[ia as usize]
+                    .height
+                    .max(self.nodes[i_e as usize].height);
+            }
+            return ib;
+        }
+
+        ia
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bvh_2d_insert_update_remove_and_query() {
+        let mut bvh = Bvh::new();
+        let mut proxies = Vec::new();
+        for i in 0..100u64 {
+            let h = ColliderHandle::from_bits(i + 1);
+            let x = (i % 10) as f32 * 2.0;
+            let y = (i / 10) as f32 * 2.0;
+            let aabb = Aabb::from_center_half_extents(Vec2::new(x, y), Vec2::splat(0.4));
+            proxies.push((h, bvh.insert(h, aabb)));
+        }
+
+        let mut hits = Vec::new();
+        bvh.query_aabb(
+            Aabb::from_min_max(Vec2::new(-0.5, -0.5), Vec2::new(2.5, 2.5)),
+            |h| {
+                hits.push(h);
+                true
+            },
+        );
+        assert_eq!(hits.len(), 4);
+
+        // Move proxy 0 far away and remove proxy 1
+        let moved_aabb = Aabb::from_center_half_extents(Vec2::new(100.0, 100.0), Vec2::splat(0.4));
+        assert!(bvh.update(proxies[0].1, moved_aabb, Vec2::new(100.0, 100.0)));
+        bvh.remove(proxies[1].1);
+
+        let mut hits_after = Vec::new();
+        bvh.query_aabb(
+            Aabb::from_min_max(Vec2::new(-0.5, -0.5), Vec2::new(2.5, 2.5)),
+            |h| {
+                hits_after.push(h);
+                true
+            },
+        );
+        assert_eq!(hits_after.len(), 2);
+    }
+}

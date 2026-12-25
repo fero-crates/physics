@@ -1,0 +1,101 @@
+//! 2D and 3D rigid-body physics engine for games and real-time simulations.
+//!
+//! `physics` provides both a 2D engine ([`d2`]) and a 3D engine ([`d3`]) sharing
+//! dimension-agnostic concepts at the crate root: rigid body types, surface materials,
+//! collision layer bitmasks, solver configuration, collision events, spatial query filters,
+//! and generational handles.
+//!
+//! # Capabilities
+//!
+//! - **Rigid bodies**: dynamic, kinematic, and static bodies with forces, torques, impulses,
+//!   damping, gravity scale, rotation locking, automatic sleeping, and continuous collision
+//!   detection (CCD).
+//! - **Shapes**:
+//!   - 2D: circle, box (cuboid), capsule, line segment, convex polygon, and compound shapes.
+//!   - 3D: sphere, box (cuboid), capsule, convex hull, triangle mesh, and compound shapes.
+//! - **Collision pipeline**: dynamic BVH broadphase, analytic + GJK/EPA + clipped manifold
+//!   narrowphase, sensors (trigger volumes), and `Started` / `Persisting` / `Ended` events.
+//! - **Solver & joints**: sequential-impulse (PGS) solver with warm-starting and position
+//!   correction, supporting distance, revolute/hinge (with limits & motor), fixed, prismatic (with
+//!   limits & motor), spherical (3D), and spring joints.
+//! - **Spatial queries & characters**: raycasts, shape-casts (sweeps), point/AABB/shape overlap
+//!   queries, and kinematic character controllers with slope handling, step-up, and ground snap.
+//!
+//! # Quick start
+//!
+//! ```fero
+//! # #[cfg(all(feature = "2d", feature = "3d"))]
+//! # fn run_demo() {
+//! use math::{Vec2, Vec3};
+//! use physics::{Material, d2, d3};
+//!
+//! // 2D: drop a circle onto a static floor
+//! let mut world2 = d2::World::with_gravity(Vec2::new(0.0, -9.81));
+//! let floor2 = world2.add_body(d2::RigidBody::static_body().with_position(Vec2::new(0.0, -1.0)));
+//! world2
+//!     .add_collider(
+//!         floor2,
+//!         d2::Collider::new(d2::Shape::cuboid(10.0, 1.0).unwrap()),
+//!     )
+//!     .unwrap();
+//! let ball2 = world2.add_body(d2::RigidBody::dynamic().with_position(Vec2::new(0.0, 3.0)));
+//! world2
+//!     .add_collider(
+//!         ball2,
+//!         d2::Collider::new(d2::Shape::circle(0.5).unwrap())
+//!             .with_material(Material::new(0.4, 0.5, 1.0)),
+//!     )
+//!     .unwrap();
+//! for _ in 0..120 {
+//!     world2.step(1.0 / 60.0);
+//! }
+//! assert!(world2.body(ball2).unwrap().position().y >= 0.45);
+//!
+//! // 3D: drop a sphere onto a static ground box
+//! let mut world3 = d3::World::with_gravity(Vec3::new(0.0, -9.81, 0.0));
+//! let floor3 =
+//!     world3.add_body(d3::RigidBody::static_body().with_position(Vec3::new(0.0, -1.0, 0.0)));
+//! world3
+//!     .add_collider(
+//!         floor3,
+//!         d3::Collider::new(d3::Shape::cuboid(10.0, 1.0, 10.0).unwrap()),
+//!     )
+//!     .unwrap();
+//! let ball3 = world3.add_body(d3::RigidBody::dynamic().with_position(Vec3::new(0.0, 3.0, 0.0)));
+//! world3
+//!     .add_collider(ball3, d3::Collider::new(d3::Shape::sphere(0.5).unwrap()))
+//!     .unwrap();
+//! for _ in 0..120 {
+//!     world3.step(1.0 / 60.0);
+//! }
+//! assert!(world3.body(ball3).unwrap().position().y >= 0.45);
+//! # }
+//! # #[cfg(not(all(feature = "2d", feature = "3d")))]
+//! # fn run_demo() {}
+//! # run_demo();
+//! ```
+//!
+//! # Features
+//!
+//! - `2d` *(enabled by default)*: compiles the [`d2`] 2D physics engine.
+//! - `3d` *(enabled by default)*: compiles the [`d3`] 3D physics engine.
+//! - `serde`: derives `serde::Serialize` and `serde::Deserialize` on core types and world state.
+
+#![deny(missing_docs)]
+
+#[cfg(feature = "serde")]
+mod serde_impl;
+mod types;
+
+pub mod prelude;
+
+#[cfg(feature = "2d")]
+pub mod d2;
+
+#[cfg(feature = "3d")]
+pub mod d3;
+
+pub use types::{
+    BodyHandle, BodyType, ColliderHandle, CollisionEvent, CollisionEventKind, CollisionGroups,
+    CombineRule, JointHandle, JointMotor, Material, PhysicsError, QueryFilter, SolverConfig,
+};

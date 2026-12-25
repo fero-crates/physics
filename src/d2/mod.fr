@@ -1,0 +1,48 @@
+//! 2D rigid-body physics engine.
+//!
+//! Includes [`World`], [`RigidBody`], [`Collider`], [`Shape`], [`Joint`], spatial queries
+//! ([`RayHit`], [`ShapeCastHit`]), and a kinematic [`CharacterController`].
+//!
+//! # Examples
+//!
+//! ```fero
+//! use math::Vec2;
+//! use physics::d2::{Collider, RigidBody, Shape, World};
+//!
+//! let mut world = World::new();
+//! let ground = world.add_body(RigidBody::static_body().with_position(Vec2::new(0.0, -1.0)));
+//! world
+//!     .add_collider(ground, Collider::new(Shape::cuboid(10.0, 1.0).unwrap()))
+//!     .unwrap();
+//!
+//! let box_body = world.add_body(RigidBody::dynamic().with_position(Vec2::new(0.0, 2.0)));
+//! world
+//!     .add_collider(box_body, Collider::new(Shape::cuboid(0.5, 0.5).unwrap()))
+//!     .unwrap();
+//!
+//! for _ in 0..90 {
+//!     world.step(1.0 / 60.0);
+//! }
+//! assert!(world.body(box_body).unwrap().position().y > 0.4);
+//! ```
+
+mod body;
+mod bvh;
+mod character;
+mod joint;
+mod narrowphase;
+mod query;
+#[cfg(feature = "serde")]
+mod serde_impl;
+mod shape;
+mod solver;
+mod transform;
+mod world;
+
+pub use body::{Collider, RigidBody};
+pub use character::{CharacterCollision, CharacterController, CharacterMovement};
+pub use joint::{Joint, JointKind};
+pub use query::{RayHit, ShapeCastHit};
+pub use shape::{MassProperties, Shape};
+pub use transform::{Aabb, Isometry};
+pub use world::World;
