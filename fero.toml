@@ -1,6 +1,6 @@
 [package]
 name = "physics"
-version = "0.2.1"
+version = "0.2.2"
 description = "2D and 3D rigid-body physics engine with BVH broadphase, GJK/EPA narrowphase, impulse solver, joints, CCD, spatial queries, and character controllers"
 license = "MIT"
 repository = "https://github.com/fero-crates/physics"
@@ -9,6 +9,7 @@ categories = ["game-development", "mathematics"]
 keywords = ["physics", "collision", "rigid-body", "2d", "3d"]
 
 [dependencies]
+errors = "0.1"
 math = "0.2.1"
 slotmap = "0.1.0"
 serde = { version = "0.1.6", optional = true }

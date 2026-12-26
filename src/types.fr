@@ -1,7 +1,6 @@
 //! Dimension-agnostic core types shared by the 2D and 3D physics engines.
 
-use std::fmt;
-
+use errors::Error;
 use slotmap::Key;
 
 /// Generational handle identifying a rigid body in a physics world.
@@ -570,33 +569,24 @@ impl JointMotor {
 }
 
 /// Errors returned by fallible physics construction and world mutation APIs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PhysicsError {
     /// The supplied rigid body handle does not exist in the world.
+    #[error("invalid rigid body handle")]
     InvalidBody(BodyHandle),
     /// The supplied collider handle does not exist in the world.
+    #[error("invalid collider handle")]
     InvalidCollider(ColliderHandle),
     /// The supplied joint handle does not exist in the world.
+    #[error("invalid joint handle")]
     InvalidJoint(JointHandle),
     /// A shape could not be constructed due to invalid or degenerate geometry.
+    #[error("invalid shape: {0}")]
     InvalidShape(&'static str),
     /// A configuration or joint parameter was invalid (e.g., negative length or same body twice).
+    #[error("invalid parameter: {0}")]
     InvalidParameter(&'static str),
 }
-
-impl fmt::Display for PhysicsError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            PhysicsError::InvalidBody(_) => f.write_str("invalid rigid body handle"),
-            PhysicsError::InvalidCollider(_) => f.write_str("invalid collider handle"),
-            PhysicsError::InvalidJoint(_) => f.write_str("invalid joint handle"),
-            PhysicsError::InvalidShape(msg) => write!(f, "invalid shape: {}", msg),
-            PhysicsError::InvalidParameter(msg) => write!(f, "invalid parameter: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for PhysicsError {}
 
 /// Canonical ordering of a collider pair so `(a, b)` and `(b, a)` share one key.
 #[cfg(any(feature = "2d", feature = "3d"))]
