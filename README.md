@@ -17,14 +17,14 @@
 
 ```toml
 [dependencies]
-physics = "0.1"
+physics = "0.2"
 ```
 
 To compile only 2D or only 3D with zero overhead for the unused dimension:
 
 ```toml
 [dependencies]
-physics = { version = "0.1", default-features = false, features = ["2d"] }
+physics = { version = "0.2", default-features = false, features = ["2d"] }
 ```
 
 Optional features:

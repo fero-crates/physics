@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use slotmap::SlotMap;
 
 use crate::{
-    BodyHandle, ColliderHandle, CollisionEvent, CollisionEventKind, JointHandle, PairContext,
-    PhysicsError, QueryFilter, SolverConfig,
+    BodyHandle, ColliderHandle, CollisionEvent, CollisionEventKind, JointHandle, Material,
+    PairContext, PhysicsError, QueryFilter, SolverConfig,
     d2::{
         body::{Collider, RigidBody},
         bvh::Bvh,
@@ -214,9 +214,47 @@ impl World {
     }
 
     /// Returns a mutable reference to the collider identified by `handle`.
+    ///
+    /// If you change a collider's material density or sensor status through this reference, call
+    /// [`World::recompute_body_mass`] on its parent body (or use [`World::set_collider_material`] /
+    /// [`World::set_collider_sensor`]) so mass and inertia stay up to date.
     #[inline]
     pub fn collider_mut(&mut self, handle: ColliderHandle) -> Option<&mut Collider> {
         self.colliders.get_mut(handle.key())
+    }
+
+    /// Updates a collider's surface [`Material`], wakes its parent body, and recomputes the
+    /// parent body's mass properties.
+    ///
+    /// Returns `true` if `handle` exists in the world, or `false` otherwise.
+    pub fn set_collider_material(&mut self, handle: ColliderHandle, material: Material) -> bool {
+        let Some(col) = self.colliders.get_mut(handle.key()) else {
+            return false;
+        };
+        col.set_material(material);
+        let body_handle = col.body;
+        if let Some(body) = self.bodies.get_mut(body_handle.key()) {
+            body.wake_up();
+        }
+        self.recompute_body_mass(body_handle);
+        true
+    }
+
+    /// Updates whether a collider acts as a sensor, wakes its parent body, and recomputes the
+    /// parent body's mass properties.
+    ///
+    /// Returns `true` if `handle` exists in the world, or `false` otherwise.
+    pub fn set_collider_sensor(&mut self, handle: ColliderHandle, is_sensor: bool) -> bool {
+        let Some(col) = self.colliders.get_mut(handle.key()) else {
+            return false;
+        };
+        col.set_sensor(is_sensor);
+        let body_handle = col.body;
+        if let Some(body) = self.bodies.get_mut(body_handle.key()) {
+            body.wake_up();
+        }
+        self.recompute_body_mass(body_handle);
+        true
     }
 
     /// Returns the number of colliders currently in the world.
@@ -301,7 +339,13 @@ impl World {
         std::mem::take(&mut self.events)
     }
 
-    fn recompute_body_mass(&mut self, body_handle: BodyHandle) {
+    /// Recomputes a dynamic body's mass, moment of inertia, and local center of mass from its
+    /// currently attached non-sensor colliders.
+    ///
+    /// Call this after mutating a collider's density or sensor status via [`World::collider_mut`].
+    /// Static bodies, kinematic bodies, and bodies with explicit custom mass properties retain
+    /// their configured mass properties.
+    pub fn recompute_body_mass(&mut self, body_handle: BodyHandle) {
         let Some(body) = self.bodies.get(body_handle.key()) else {
             return;
         };
@@ -452,7 +496,11 @@ impl World {
             HashMap::new();
         let mut wake_bodies: Vec<BodyHandle> = Vec::new();
 
-        for pair in candidate_pairs {
+        let mut sorted_candidates: Vec<(ColliderHandle, ColliderHandle)> =
+            candidate_pairs.into_iter().collect();
+        sorted_candidates.sort();
+
+        for pair in sorted_candidates {
             let (col_a_h, col_b_h) = pair;
             let (Some(col_a), Some(col_b)) = (
                 self.colliders.get(col_a_h.key()),
@@ -1243,5 +1291,71 @@ impl<'de> Deserialize<'de> for World {
         };
         world.rebuild_broadphase();
         Ok(world)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collider_mutation_recomputes_body_mass() {
+        let mut world = World::new();
+        let body = world.add_body(RigidBody::dynamic());
+        let col = world
+            .add_collider(
+                body,
+                Collider::new(Shape::cuboid(1.0, 1.0).unwrap())
+                    .with_material(Material::new(0.5, 0.0, 1.0)),
+            )
+            .unwrap();
+        let m1 = world.body(body).unwrap().mass_properties().mass;
+        assert!((m1 - 4.0).abs() < 1e-4);
+
+        assert!(world.set_collider_material(col, Material::new(0.5, 0.0, 3.0)));
+        let m2 = world.body(body).unwrap().mass_properties().mass;
+        assert!((m2 - 12.0).abs() < 1e-4);
+
+        assert!(world.set_collider_sensor(col, true));
+        // With only a sensor attached, falls back to unit mass.
+        assert!((world.body(body).unwrap().mass_properties().mass - 1.0).abs() < 1e-4);
+
+        // Mutating via collider_mut + explicit recompute_body_mass.
+        world.collider_mut(col).unwrap().set_sensor(false);
+        world.recompute_body_mass(body);
+        assert!((world.body(body).unwrap().mass_properties().mass - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hooks_receive_candidate_pairs_in_canonical_order() {
+        struct RecordingHooks {
+            seen: std::cell::RefCell<Vec<(ColliderHandle, ColliderHandle)>>,
+        }
+        impl PhysicsHooks for RecordingHooks {
+            fn filter_contact(&self, ctx: &PairContext) -> bool {
+                self.seen
+                    .borrow_mut()
+                    .push((ctx.collider_a, ctx.collider_b));
+                true
+            }
+        }
+
+        let mut world = World::with_gravity(Vec2::ZERO);
+        for i in 0..6 {
+            let b = world
+                .add_body(RigidBody::dynamic().with_position(Vec2::new((i as f32) * 0.2, 0.0)));
+            world
+                .add_collider(b, Collider::new(Shape::circle(1.0).unwrap()))
+                .unwrap();
+        }
+        let mut hooks = RecordingHooks {
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        world.step_with_hooks(1.0 / 60.0, &mut hooks);
+        let seen = hooks.seen.into_inner();
+        assert!(!seen.is_empty());
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted);
     }
 }

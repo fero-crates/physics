@@ -562,6 +562,12 @@ impl Collider {
     }
 
     /// Sets the collider's surface [`Material`].
+    ///
+    /// If the collider is already attached to a dynamic body in a [`World`](crate::d3::World) and
+    /// `material.density` changed, call
+    /// [`World::recompute_body_mass`](crate::d3::World::recompute_body_mass) (or use
+    /// [`World::set_collider_material`](crate::d3::World::set_collider_material)) to update the
+    /// body's mass and inertia.
     #[inline]
     pub fn set_material(&mut self, material: Material) {
         self.material = material;
@@ -586,6 +592,11 @@ impl Collider {
     }
 
     /// Sets whether this collider acts as a sensor.
+    ///
+    /// If the collider is already attached to a dynamic body in a [`World`](crate::d3::World),
+    /// call [`World::recompute_body_mass`](crate::d3::World::recompute_body_mass) (or use
+    /// [`World::set_collider_sensor`](crate::d3::World::set_collider_sensor)) so the parent body's
+    /// mass and inertia reflect the change.
     #[inline]
     pub fn set_sensor(&mut self, is_sensor: bool) {
         self.is_sensor = is_sensor;
